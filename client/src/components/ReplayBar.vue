@@ -1,0 +1,151 @@
+<script setup>
+import {ref,onBeforeUnmount,onMounted} from 'vue'
+import {Play,Pause,StepBack,StepForward,X} from 'lucide-vue-next'
+import {apiRequest} from '../api/http'
+const props=defineProps({worldId:String})
+const emit=defineEmits(['frame','close','playing'])
+const first=ref(0), last=ref(0), tick=ref(0), target=ref(0), speed=ref(1)
+const missing=ref(false)
+const playing=ref(false), error=ref(''), loading=ref(false)
+const batchSize = 12
+let timer, scene, ground, duration = 1000
+let batch, pending, generation = 0, deadline = 0
+
+function cancelRequest() {
+  generation++
+  pending?.controller.abort()
+  pending = null
+  loading.value = false
+}
+
+function fetchBatch(start) {
+  if (pending?.start === start) return pending.promise
+  pending?.controller.abort()
+  const controller = new AbortController()
+  const path = '/worlds/' + props.worldId + '/replay/' + start + '?count=' + batchSize
+  const promise = apiRequest(path, { signal: controller.signal }).then(({ data }) => {
+    if (!data || data.frames) return data
+    // Older servers return one frame even when count is specified.
+    return { ...data, frames: [data], scenes: { [data.scene]: data.ground } }
+  })
+  pending = { start, controller, promise }
+  return promise
+}
+
+function pause() {
+  clearTimeout(timer)
+  deadline = 0
+  playing.value = false
+  emit('playing', false)
+}
+
+function schedule(reset = false) {
+  clearTimeout(timer)
+  if (reset) deadline = 0
+  if (!playing.value || loading.value) return
+  if (tick.value >= last.value) return pause()
+  const end = batch?.frames.at(-1)?.tick
+  if (end < last.value && end - tick.value <= batchSize / 2 && !pending) {
+    // A failed prefetch is retried on demand, not reported during cached playback.
+    fetchBatch(end + 1).catch(() => {
+      if (pending?.start === end + 1 && !loading.value) pending = null
+    })
+  }
+  const now = performance.now()
+  const interval = duration / speed.value
+  if (!deadline || now - deadline >= interval) deadline = now
+  deadline += interval
+  timer = setTimeout(() => load(tick.value + 1), Math.max(0, deadline - now))
+}
+
+async function load(n) {
+  const version = generation
+  loading.value = true
+  error.value = ''
+  try {
+    let data = batch?.frames.find(frame => frame.tick === n)
+    if (!data) {
+      const result = await fetchBatch(n)
+      if (version !== generation) return
+      pending = null
+      if (!result) {
+        error.value = '暂无 V2 录像，运行模拟至少一秒后再试'
+        pause()
+        return
+      }
+      batch = result
+      first.value = batch.first
+      last.value = batch.last
+      data = batch.frames[0]
+    }
+    tick.value = target.value = data.tick
+    missing.value = !!data.missing
+    if (missing.value) return
+    if (scene !== data.scene) {
+      scene = data.scene
+      ground = batch.scenes[scene]
+    }
+    for (const item of data.organisms) {
+      item.composition = batch.models[item.model_ref]
+      for (const [id, state] of Object.entries(item.component_states)) {
+        state.properties = item.composition.properties[id]
+      }
+    }
+    duration = data.dt_ms
+    emit('frame', { ground, organisms: data.organisms })
+  } catch (e) {
+    if (version !== generation) return
+    pending = null
+    pause()
+    error.value = '读取录像失败，请检查游戏服务器版本或连接'
+  } finally {
+    if (version === generation) {
+      loading.value = false
+      schedule()
+    }
+  }
+}
+function seek(n){
+  pause()
+  cancelRequest()
+  missing.value=false
+  target.value=Number(n)
+  timer=setTimeout(()=>load(target.value),85)
+}
+function toggle(){
+  if(playing.value)return pause()
+  clearTimeout(timer)
+  playing.value=true;emit('playing',true)
+  if(target.value!==tick.value)load(target.value)
+  else if(tick.value>=last.value)load(first.value)
+  else schedule()
+}
+function clock(n){
+  const seconds=Math.floor(n*duration/1000)
+  return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':')
+}
+onMounted(()=>load(0))
+onBeforeUnmount(()=>{clearTimeout(timer);cancelRequest()})
+</script>
+<template>
+  <div class="replay" aria-label="世界录像">
+    <b>录像回放</b>
+    <template v-if="last">
+      <button title="上一秒" :disabled="target<=first" @click="seek(target-1)"><StepBack :size="15"/></button>
+      <button :title="playing?'暂停回放':'播放'" :disabled="last===first" @click="toggle"><Pause v-if="playing" :size="17"/><Play v-else :size="17"/></button>
+      <button title="下一秒" :disabled="target>=last" @click="seek(target+1)"><StepForward :size="15"/></button>
+      <span>{{clock(target)}} / {{clock(last)}}</span>
+      <input type="range" aria-label="录像时间轴" :min="first" :max="last" :value="target" @input="seek($event.target.value)"/>
+      <span>Tick {{target}}</span>
+      <span v-if="missing && !error" role="status">没有该帧</span>
+      <select v-model.number="speed" aria-label="播放速度" @change="schedule(true)"><option v-for="s in [0.5,1,2,4]" :key="s" :value="s">{{s}}×</option></select>
+    </template>
+    <span v-if="error" role="alert">{{error}}</span><span v-else-if="!last">正在读取录像…</span>
+    <button v-if="error" @click="load(target)">重试</button>
+    <button class="exit" @click="emit('close')"><X :size="14"/>返回实时</button>
+  </div>
+</template>
+<style scoped>
+.replay{position:absolute;inset:auto 12px 12px;z-index:6;display:flex;align-items:center;gap:10px;padding:10px 14px;background:#0c1826f5;border:1px solid #385060;border-radius:10px;color:#dcebf4;font:12px system-ui;font-variant-numeric:tabular-nums;flex-wrap:wrap}
+b{color:#76d8ce}button,select{display:flex;align-items:center;gap:5px;background:#1a3040;border:1px solid #304758;border-radius:6px;color:inherit;height:30px;padding:0 8px}button:hover{color:#76d8ce}button:disabled{opacity:.4}input{min-width:90px;flex:1;accent-color:#76d8ce;cursor:pointer}.exit{margin-left:auto}[role=alert]{color:#ffcf97}
+</style>

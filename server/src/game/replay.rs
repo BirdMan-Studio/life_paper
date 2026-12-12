@@ -1,0 +1,747 @@
+use crate::domain::{MapPosition, World, organism::ContainerState, world::WorldMatter};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub const SEGMENT_TICKS: u64 = 100;
+const VERSION: u32 = 2;
+
+// Playback data only. Never serialize an AI runtime or program into a public frame.
+#[derive(Serialize)]
+struct ReplayFrame<'a> {
+    schema_version: u32,
+    world_id: Uuid,
+    tick: u64,
+    dt_ms: u32,
+    committed_at: DateTime<Utc>,
+    scene_ref: String,
+    organisms: BTreeMap<Uuid, VisualOrganism<'a>>,
+    matter: &'a WorldMatter,
+    tutorial: Option<Progress<'a>>,
+}
+
+#[derive(Serialize)]
+struct VisualOrganism<'a> {
+    model_ref: String,
+    model_id: Uuid,
+    owner_user_id: i64,
+    name: &'a str,
+    position: &'a MapPosition,
+    rotation_mdeg: i32,
+    motion: Option<&'a super::dynamics::MotionState>,
+    component_states: BTreeMap<Uuid, VisualComponent<'a>>,
+}
+
+#[derive(Serialize)]
+struct VisualComponent<'a> {
+    durability: u32,
+    energy_mj: u64,
+    container: &'a ContainerState,
+}
+
+#[derive(Serialize)]
+struct Progress<'a> {
+    fired_events: &'a BTreeSet<String>,
+    completed: bool,
+    saw_ejecta: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReplayManifest {
+    schema_version: u32,
+    recording_id: Uuid,
+    world_id: Uuid,
+    first_tick: u64,
+    last_tick: u64,
+    segment_ticks: u64,
+    // Only this prefix of the current segment is published.
+    committed_bytes: u64,
+    #[serde(default)]
+    definition_last_tick: BTreeMap<String, u64>,
+}
+
+fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, data)
+        .and_then(|_| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+// Immutable, content-addressed definitions let older frames keep their original
+// terrain and model even after a configuration change or server restart.
+fn definition(
+    dir: &Path,
+    value: serde_json::Value,
+    seen: &mut HashSet<String>,
+) -> io::Result<String> {
+    let data = serde_json::to_vec(&value)?;
+    let key = format!("{:x}", Sha256::digest(&data));
+    let path = dir.join(format!("{key}.json"));
+    if seen.insert(key.clone()) && !path.try_exists()? {
+        publish(&path, &data)?;
+    }
+    Ok(key)
+}
+
+pub fn recording_path(storage_dir: &Path, world_id: Uuid) -> PathBuf {
+    storage_dir.join(world_id.to_string()).join("replay")
+}
+
+use std::{
+    sync::{
+        Arc, RwLock,
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+const SWEEP: Duration = Duration::from_secs(60);
+struct Job {
+    id: Uuid,
+    snapshot: Arc<World>,
+    at: DateTime<Utc>,
+}
+
+// Bounded lock stripes: readers can share a world, while a sweep, append
+// or world deletion must wait until its readers have loaded all definitions.
+struct ReplayLocks([RwLock<()>; 64]);
+
+impl ReplayLocks {
+    fn for_world(&self, id: Uuid) -> &RwLock<()> {
+        &self.0[id.as_bytes()[15] as usize % self.0.len()]
+    }
+}
+
+pub struct Recorder {
+    tx: Option<SyncSender<Job>>,
+    worker: Option<thread::JoinHandle<()>>,
+    disk: Arc<ReplayLocks>,
+}
+
+impl Recorder {
+    pub fn start(storage: PathBuf) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(16);
+        let disk = Arc::new(ReplayLocks(std::array::from_fn(|_| RwLock::new(()))));
+        let guard = disk.clone();
+        let worker = thread::Builder::new()
+            .name("replay-writer".into())
+            .spawn(move || {
+                let mut next = Instant::now();
+                loop {
+                    if Instant::now() >= next {
+                        if let Err(error) = sweep(&storage, &guard) {
+                            tracing::warn!(%error,"replay sweep failed");
+                        }
+                        next = Instant::now() + SWEEP;
+                    }
+                    match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                        Ok(Job { id, snapshot, at }) => {
+                            let _lock = guard.for_world(id).write().unwrap();
+                            // A queued snapshot must never resurrect a deleted world.
+                            if storage.join(id.to_string()).join("world.json").is_file()
+                                && let Err(error) = record_at(&storage, id, &snapshot, at)
+                            {
+                                tracing::warn!(%error,%id,tick=snapshot.tick,"replay write failed");
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+            disk,
+        })
+    }
+    pub fn enqueue(&self, id: Uuid, snapshot: Arc<World>) {
+        let tick = snapshot.tick;
+        if let Err(error) = self.tx.as_ref().unwrap().try_send(Job {
+            id,
+            snapshot,
+            at: Utc::now(),
+        }) {
+            tracing::warn!(%error,%id,tick,"skipping replay frame");
+        }
+    }
+    pub fn read_guard(&self, id: Uuid) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.disk.for_world(id).read().unwrap()
+    }
+    pub fn deletion_guard(&self, id: Uuid) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.disk.for_world(id).write().unwrap()
+    }
+}
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(thread) = self.worker.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn sweep(storage: &Path, disk: &ReplayLocks) -> io::Result<()> {
+    let cutoff = Utc::now() - chrono::Duration::days(1);
+    for item in fs::read_dir(storage)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(id) = Uuid::parse_str(&item.file_name().to_string_lossy()) else {
+            continue;
+        };
+        let root = recording_path(storage, id);
+        let _lock = disk.for_world(id).write().unwrap();
+        if root.join("manifest.json").is_file()
+            && let Err(error) = expire(&root, id, cutoff)
+        {
+            tracing::warn!(%id,%error,"replay expiration failed");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Stamp {
+    tick: u64,
+    committed_at: DateTime<Utc>,
+}
+
+// Advance the visible boundary before unlinking complete segments. A partial
+// first segment stays intact so byte offsets and in-flight readers remain valid.
+fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let path = root.join("manifest.json");
+    let mut index: ReplayManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    if index.schema_version != VERSION
+        || index.world_id != id
+        || index.first_tick == 0
+        || index.segment_ticks != SEGMENT_TICKS
+    {
+        return Err(io::Error::other("invalid replay index"));
+    }
+    let mut segments = BTreeMap::new();
+    for file in fs::read_dir(root.join("segments"))? {
+        let file = file?;
+        let name = file.file_name();
+        let Some(start) = name
+            .to_string_lossy()
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let end = start.saturating_add(SEGMENT_TICKS - 1);
+        if name == std::ffi::OsString::from(format!("{start}-{end}.jsonl"))
+            && start <= index.last_tick
+        {
+            segments.insert(end, file.path());
+        }
+    }
+    let mut first = None;
+    for (&end, file) in segments.range(index.first_tick..) {
+        let limit = if end >= index.last_tick {
+            index.committed_bytes
+        } else {
+            u64::MAX
+        };
+        for line in BufReader::new(fs::File::open(file)?.take(limit)).lines() {
+            let stamp: Stamp = serde_json::from_str(&line?)?;
+            if stamp.tick >= index.first_tick && stamp.committed_at >= cutoff {
+                first = Some(stamp.tick);
+                break;
+            }
+        }
+        if first.is_some() {
+            break;
+        }
+    }
+    let Some(first) = first else {
+        // Require the last committed segment before expiring a whole recording.
+        if segments
+            .last_key_value()
+            .is_some_and(|(end, _)| *end >= index.last_tick)
+        {
+            fs::remove_dir_all(root)?;
+        }
+        return Ok(());
+    };
+    if first != index.first_tick {
+        index.first_tick = first;
+        let mut obsolete = Vec::new();
+        index.definition_last_tick.retain(|hash, last| {
+            if *last >= first {
+                return true;
+            }
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                obsolete.push(hash.clone());
+            }
+            false
+        });
+        publish(&path, &serde_json::to_vec_pretty(&index)?)?;
+        for hash in obsolete {
+            fs::remove_file(root.join("definitions").join(format!("{hash}.json")))?;
+        }
+    }
+    for (_, file) in segments.range(..first) {
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn record(storage_dir: &Path, world_id: Uuid, world: &World) -> io::Result<()> {
+    record_at(storage_dir, world_id, world, Utc::now())
+}
+fn record_at(
+    storage_dir: &Path,
+    world_id: Uuid,
+    world: &World,
+    at: DateTime<Utc>,
+) -> io::Result<()> {
+    let tick = world.tick;
+    if tick == 0 {
+        return Err(io::Error::other("replay starts after the first tick"));
+    }
+    let root = recording_path(storage_dir, world_id);
+    let segments = root.join("segments");
+    let defs = root.join("definitions");
+    fs::create_dir_all(&segments)?;
+    fs::create_dir_all(&defs)?;
+    let index = root.join("manifest.json");
+    let mut manifest: ReplayManifest = match fs::read(&index) {
+        Ok(data) => serde_json::from_slice(&data)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ReplayManifest {
+            schema_version: VERSION,
+            recording_id: world_id,
+            world_id,
+            definition_last_tick: BTreeMap::new(),
+            first_tick: tick,
+            last_tick: 0,
+            segment_ticks: SEGMENT_TICKS,
+            committed_bytes: 0,
+        },
+        Err(e) => return Err(e),
+    };
+    if manifest.schema_version != VERSION
+        || manifest.world_id != world_id
+        || manifest.segment_ticks != SEGMENT_TICKS
+    {
+        return Err(io::Error::other("incompatible replay manifest"));
+    }
+    if tick == manifest.last_tick {
+        return Ok(());
+    }
+    if tick < manifest.last_tick {
+        return Err(io::Error::other("replay tick moved backwards"));
+    }
+    let mut seen = HashSet::new();
+    let scene_ref = definition(
+        &defs,
+        json!({
+            "default_terrain":world.default_terrain(),"terrain_layers":world.terrain_layers(),
+            "ground":world.ground_config(),"spawn_point":world.spawn_point,
+            "tutorial_definition":world.tutorial.as_ref().map(|t|&t.definition)
+        }),
+        &mut seen,
+    )?;
+    let mut organisms = BTreeMap::new();
+    for (id, o) in &world.organisms {
+        let m = &o.composition;
+        let properties: BTreeMap<_, _> = o
+            .component_states
+            .iter()
+            .map(|(id, s)| (id, &s.properties))
+            .collect();
+        let model_ref = definition(
+            &defs,
+            json!({
+                "schema_version":m.schema_version,"root_body":m.root_body,"components":m.components,
+                "connections":m.connections,"properties":properties
+            }),
+            &mut seen,
+        )?;
+        let component_states = o
+            .component_states
+            .iter()
+            .map(|(id, s)| {
+                (
+                    *id,
+                    VisualComponent {
+                        durability: s.durability,
+                        energy_mj: s.energy_mj,
+                        container: &s.container,
+                    },
+                )
+            })
+            .collect();
+        organisms.insert(
+            *id,
+            VisualOrganism {
+                model_ref,
+                model_id: o.model_id,
+                owner_user_id: o.owner_user_id,
+                name: &o.name,
+                position: &o.position,
+                rotation_mdeg: o.rotation_mdeg,
+                motion: o.motion.as_ref(),
+                component_states,
+            },
+        );
+    }
+    let frame = ReplayFrame {
+        schema_version: VERSION,
+        world_id,
+        tick,
+        dt_ms: 1000,
+        committed_at: at,
+        scene_ref,
+        organisms,
+        matter: &world.matter,
+        tutorial: world.tutorial.as_ref().map(|t| Progress {
+            fired_events: &t.fired_events,
+            completed: t.completed,
+            saw_ejecta: t.saw_ejecta,
+        }),
+    };
+    let mut line = serde_json::to_vec(&frame)?;
+    line.push(b'\n');
+    let start = ((tick - 1) / SEGMENT_TICKS) * SEGMENT_TICKS + 1;
+    let end = start.saturating_add(SEGMENT_TICKS - 1);
+    let path = segments.join(format!("{start}-{end}.jsonl"));
+    let offset = if manifest.last_tick >= start {
+        manifest.committed_bytes
+    } else {
+        0
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(offset == 0)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len < offset {
+        return Err(io::Error::other("truncated replay segment"));
+    }
+    // Discard an unfinished append left before the manifest rename.
+    if len > offset {
+        file.set_len(offset)?;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&line)?;
+    file.sync_data()?;
+    for key in seen {
+        manifest.definition_last_tick.insert(key, tick);
+    }
+    manifest.last_tick = tick;
+    manifest.committed_bytes = offset + line.len() as u64;
+    publish(&index, &serde_json::to_vec_pretty(&manifest)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{organism::OrganismInstance, world::MatterSource, *};
+    use serde_json::Value;
+
+    #[test]
+    fn replay_reads_exclude_cleanup_until_last_reader_leaves() {
+        let locks = ReplayLocks(std::array::from_fn(|_| RwLock::new(())));
+        let id = Uuid::new_v4();
+        let first = locks.for_world(id).read().unwrap();
+        let second = locks.for_world(id).try_read().unwrap();
+        assert!(locks.for_world(id).try_write().is_err());
+        drop(first);
+        assert!(locks.for_world(id).try_write().is_err());
+        drop(second);
+        assert!(locks.for_world(id).try_write().is_ok());
+    }
+
+    #[test]
+    fn rolling_window_and_worker_shutdown() {
+        let base = std::env::temp_dir().join(format!("replay-worker-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let root = recording_path(&base, id);
+        fs::create_dir_all(base.join(id.to_string())).unwrap();
+        fs::write(base.join(id.to_string()).join("world.json"), "{}").unwrap();
+        let mut w = generate_basic_world(&create_default_terrain_registry().unwrap()).unwrap();
+        let cutoff = Utc::now() - chrono::Duration::days(1);
+        w.tick = 99;
+        w.tutorial = Some(crate::tutorial::TutorialRuntime::new(json!({"events":[]})));
+        record_at(&base, id, &w, cutoff - chrono::Duration::seconds(1)).unwrap();
+        w.tick = 100;
+        w.tutorial = None;
+        record_at(&base, id, &w, cutoff).unwrap();
+        expire(&root, id, cutoff).unwrap();
+        assert_eq!(playback(&base, id, 7, 99).unwrap()["first"], 100);
+        assert_eq!(fs::read_dir(root.join("definitions")).unwrap().count(), 1);
+        let writer = Recorder::start(base.clone()).unwrap();
+        for tick in 101..104 {
+            w.tick = tick;
+            writer.enqueue(id, Arc::new(w.clone()));
+        }
+        let deleted = Uuid::new_v4();
+        writer.enqueue(deleted, Arc::new(w));
+        drop(writer);
+        assert!(!base.join(deleted.to_string()).exists());
+        assert_eq!(playback(&base, id, 7, 0).unwrap()["tick"], 103);
+        expire(&root, id, cutoff + chrono::Duration::seconds(1)).unwrap();
+        assert!(!root.join("segments/1-100.jsonl").exists());
+        assert_eq!(playback(&base, id, 7, 1).unwrap()["first"], 101);
+        expire(&root, id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        assert!(!root.exists());
+        assert!(base.join(id.to_string()).join("world.json").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn playback_separates_shared_definitions_and_private_state() {
+        let base = std::env::temp_dir().join(format!("replay-test-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let root = recording_path(&base, id);
+        let mut w = generate_basic_world(&create_default_terrain_registry().unwrap()).unwrap();
+        let registry = create_default_component_registry().unwrap();
+        let mut model = BiologicalOrganism::new(OrganismProgramId::new());
+        let body = model.add_component("small_body_1", &registry).unwrap();
+        for _ in 0..2 {
+            let mut o =
+                OrganismInstance::from_model(model.id, 7, "demo".into(), model.clone(), &registry)
+                    .unwrap();
+            o.ai.memory.insert("private_key".into(), json!("hidden"));
+            w.organisms.insert(o.id, o);
+        }
+        w.tutorial = Some(crate::tutorial::TutorialRuntime::new(json!({"events":[]})));
+        let mass = BTreeMap::from([(ElementId::new("water").unwrap(), 20.)]);
+        w.matter
+            .deposit(MapPosition::default(), 1, mass.clone(), None)
+            .unwrap();
+        w.matter
+            .eject(
+                [0., 1.],
+                [2., 3.],
+                mass,
+                MatterSource {
+                    organism_id: *w.organisms.keys().next().unwrap(),
+                    component_id: body,
+                },
+            )
+            .unwrap();
+        w.tick = 99;
+        record(&base, id, &w).unwrap();
+        let path = root.join("segments/1-100.jsonl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        w.tick = 100;
+        w.tutorial.as_mut().unwrap().completed = true;
+        w.organisms.values_mut().next().unwrap().position.x = 42;
+        record(&base, id, &w).unwrap();
+        record(&base, id, &w).unwrap();
+        let raw = fs::read_to_string(path).unwrap();
+        for key in [
+            "private_key",
+            "program_id",
+            "terrain_layers",
+            "tutorial_definition",
+            "composition",
+            "active_records",
+        ] {
+            assert!(!raw.contains(key), "{key}");
+        }
+        let frames: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1]["tutorial"]["completed"], true);
+        assert_eq!(frames[1]["matter"], json!(w.matter));
+        assert_eq!(
+            frames[1]["organisms"][w.organisms.keys().next().unwrap().to_string()]["position"]["x"],
+            42
+        );
+        assert_eq!(fs::read_dir(root.join("definitions")).unwrap().count(), 2);
+        w.tick = 102;
+        w.tutorial = None;
+        record(&base, id, &w).unwrap();
+        assert_eq!(fs::read_dir(root.join("segments")).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(root.join("definitions")).unwrap().count(), 3);
+        let index: ReplayManifest =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!((index.first_tick, index.last_tick), (99, 102));
+        let latest = playback(&base, id, 7, 0).unwrap();
+        assert_eq!(latest["tick"], 102);
+        let batch = playback_batch(&base, id, 7, 99, 12).unwrap();
+        assert_eq!(batch["frames"].as_array().unwrap().len(), 4);
+        assert_eq!(batch["frames"][2], json!({"tick":101,"missing":true}));
+        assert_eq!(batch["frames"][3]["organisms"], latest["organisms"]);
+        assert_eq!(batch["models"].as_object().unwrap().len(), 1);
+        assert_eq!(batch["scenes"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            playback_batch(&base, id, 8, 99, 12).unwrap()["models"],
+            json!({})
+        );
+        assert_eq!(
+            playback(&base, id, 7, 101).unwrap(),
+            json!({"first":99,"last":102,"tick":101,"missing":true})
+        );
+        assert_eq!(latest["models"].as_object().unwrap().len(), 1);
+        assert_eq!(latest["organisms"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            playback(&base, id, 7, 99).unwrap()["tutorial"]["completed"],
+            false
+        );
+        assert_eq!(playback(&base, id, 8, 100).unwrap()["organisms"], json!([]));
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
+// Keep the original single-frame response for existing clients.
+pub fn playback(
+    storage: &Path,
+    id: Uuid,
+    user: i64,
+    requested: u64,
+) -> io::Result<serde_json::Value> {
+    let mut batch = playback_batch(storage, id, user, requested, 1)?;
+    if batch.is_null() {
+        return Ok(batch);
+    }
+    let mut frame = batch["frames"][0].take();
+    frame["first"] = batch["first"].take();
+    frame["last"] = batch["last"].take();
+    if let Some(scene) = frame["scene"].as_str().map(str::to_owned) {
+        frame["ground"] = batch["scenes"][scene].take();
+        frame["models"] = batch["models"].take();
+    }
+    Ok(frame)
+}
+
+pub fn playback_batch(
+    storage: &Path,
+    id: Uuid,
+    user: i64,
+    requested: u64,
+    count: u64,
+) -> io::Result<serde_json::Value> {
+    use serde_json::Value;
+    use std::io::{BufRead, BufReader, Read};
+    let root = recording_path(storage, id);
+    let data = match fs::read(root.join("manifest.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
+        other => other?,
+    };
+    let index: ReplayManifest = serde_json::from_slice(&data)?;
+    if index.world_id != id || index.schema_version != VERSION || index.first_tick > index.last_tick
+    {
+        return Err(io::Error::other("invalid recording"));
+    }
+    let target = if requested == 0 {
+        index.last_tick
+    } else {
+        requested.clamp(index.first_tick, index.last_tick)
+    };
+    let start = (target - 1) / SEGMENT_TICKS * SEGMENT_TICKS + 1;
+    let definition = |key: &Value| -> io::Result<Value> {
+        let hash = key
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| io::Error::other("invalid definition"))?;
+        Ok(serde_json::from_slice(&fs::read(
+            root.join("definitions").join(format!("{hash}.json")),
+        )?)?)
+    };
+    let stop = target
+        .saturating_add(count.clamp(1, 24) - 1)
+        .min(index.last_tick);
+    let mut frames: Vec<Value> = (target..=stop)
+        .map(|tick| json!({"tick":tick,"missing":true}))
+        .collect();
+    let mut scenes = BTreeMap::new();
+    let mut models = BTreeMap::new();
+    for start in (start..=stop).step_by(SEGMENT_TICKS as usize) {
+        let end = start.saturating_add(SEGMENT_TICKS - 1);
+        let path = root.join("segments").join(format!("{start}-{end}.jsonl"));
+        let file = match fs::File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        let limit = if end >= index.last_tick {
+            index.committed_bytes
+        } else {
+            u64::MAX
+        };
+        let mut reader = BufReader::new(file.take(limit));
+        let mut line = String::new();
+        while reader.read_line(&mut line)? != 0 {
+            if !line.ends_with('\n') {
+                break;
+            }
+            #[derive(Deserialize)]
+            struct Header {
+                tick: u64,
+            }
+            let tick = serde_json::from_str::<Header>(&line)?.tick;
+            if tick < target {
+                line.clear();
+                continue;
+            }
+            if tick > stop {
+                break;
+            }
+            let mut frame: Value = serde_json::from_str(&line)?;
+            let key = frame["scene_ref"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing scene"))?;
+            if !scenes.contains_key(key) {
+                let scene = definition(&frame["scene_ref"])?;
+                let config: Option<crate::domain::GroundGenerationConfig> =
+                    serde_json::from_value(scene["ground"].clone())?;
+                let permutations = config
+                    .as_ref()
+                    .map(|g| g.perlin_permutations())
+                    .unwrap_or_default();
+                scenes.insert(key.to_owned(),json!({"generator":config,"perlin_permutations":permutations,"default_terrain":scene["default_terrain"],"terrain_layers":scene["terrain_layers"]}));
+            }
+            let mut organisms = Vec::new();
+            for (key, o) in frame["organisms"]
+                .as_object_mut()
+                .ok_or_else(|| io::Error::other("missing organisms"))?
+            {
+                if o["owner_user_id"].as_i64() != Some(user) {
+                    continue;
+                }
+                let hash = o["model_ref"].as_str().unwrap_or_default().to_owned();
+                if !models.contains_key(&hash) {
+                    models.insert(hash, definition(&o["model_ref"])?);
+                }
+                o["id"] = json!(key);
+                organisms.push(o.take());
+            }
+            frames[(tick - target) as usize] = json!({"tick":tick,"dt_ms":frame["dt_ms"],"scene":frame["scene_ref"],"organisms":organisms,"tutorial":frame["tutorial"]});
+            if tick == stop {
+                break;
+            }
+            line.clear();
+        }
+    }
+    let mut response = json!({"first":index.first_tick,"last":index.last_tick});
+    response["frames"] = Value::Array(frames);
+    response["models"] = Value::Object(models.into_iter().collect());
+    response["scenes"] = Value::Object(scenes.into_iter().collect());
+    Ok(response)
+}

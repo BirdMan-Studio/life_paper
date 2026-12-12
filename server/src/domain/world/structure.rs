@@ -1,5 +1,6 @@
 use crate::domain::terrain::TerrainId;
-use noise::{NoiseFn, Perlin};
+use noise::core::perlin::perlin_2d;
+use noise::permutationtable::{NoiseHasher, PermutationTable};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -15,6 +16,40 @@ pub struct GroundProperties {
     pub moisture: u8,
     pub nutrients: u8,
     pub temperature: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NutrientTier {
+    Poor,
+    Medium,
+    Rich,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperatureTier {
+    Cold,
+    Warm,
+    Hot,
+}
+
+impl GroundProperties {
+    pub fn nutrient_tier(self) -> NutrientTier {
+        match self.nutrients {
+            0..=20 => NutrientTier::Poor,
+            21..=80 => NutrientTier::Medium,
+            _ => NutrientTier::Rich,
+        }
+    }
+
+    pub fn temperature_tier(self) -> TemperatureTier {
+        match self.temperature {
+            0..=20 => TemperatureTier::Cold,
+            21..=80 => TemperatureTier::Warm,
+            _ => TemperatureTier::Hot,
+        }
+    }
 }
 
 /// 地层分类所需的地形 ID。规则数据随世界保存，因此更换注册表或调参不会改变旧世界。
@@ -43,14 +78,82 @@ impl Default for GroundTerrainProfile {
     }
 }
 
-/// 地层生成参数。所有字段都是公开的，世界类型可以直接替换噪声尺度、种子和分类规则。
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseShape {
+    #[default]
+    Smooth,
+    Valleys,
+    Ridges,
+    Slope,
+    DirectionalSlope,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct NoiseChannelConfig {
+    pub scale_x_px: u32,
+    pub scale_y_px: u32,
+    pub variation_percent: u8,
+    pub bias_percent: i16,
+    pub shape: NoiseShape,
+    #[serde(default = "unit_multiplier")]
+    pub frequency_multiplier: f64,
+    #[serde(default = "unit_multiplier")]
+    pub amplitude_multiplier: f64,
+    #[serde(default = "one_octave")]
+    pub octaves: u8,
+}
+
+fn unit_multiplier() -> f64 {
+    1.0
+}
+
+fn one_octave() -> u8 {
+    1
+}
+
+impl Default for NoiseChannelConfig {
+    fn default() -> Self {
+        Self {
+            scale_x_px: 384,
+            scale_y_px: 384,
+            variation_percent: 100,
+            bias_percent: 0,
+            shape: NoiseShape::Smooth,
+            frequency_multiplier: unit_multiplier(),
+            amplitude_multiplier: unit_multiplier(),
+            octaves: one_octave(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiomeRules {
+    HeightMoisture,
+    HeightMoistureWaterBands,
+    HeightMoistureWaterBandsV2,
+    HeightMoistureWaterBandsV3,
+    HeightMoistureWaterBandsV4,
+}
+
+/// 地层生成参数，随世界存档保存。
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct GroundGenerationConfig {
     pub seed: u64,
     pub noise_scale_px: u32,
     pub variation_percent: u8,
     pub profile: GroundTerrainProfile,
     pub area: Option<TerrainArea>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<[NoiseChannelConfig; 4]>,
+    #[serde(default)]
+    pub elevation_biomes: bool,
+    /// Omitted in older saves, which keep their original classification and matter baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome_rules: Option<BiomeRules>,
+    #[serde(default)]
+    pub nutrients_share_moisture_noise: bool,
 }
 
 impl Default for GroundGenerationConfig {
@@ -61,13 +164,20 @@ impl Default for GroundGenerationConfig {
             variation_percent: 100,
             profile: GroundTerrainProfile::default(),
             area: None,
+            channels: None,
+            elevation_biomes: false,
+            biome_rules: None,
+            nutrients_share_moisture_noise: false,
         }
     }
 }
 
 impl GroundGenerationConfig {
+    fn noise_source(&self, index: usize) -> usize {
+        if index == 2 && self.nutrients_share_moisture_noise { 1 } else { index }
+    }
+
     pub fn perlin_permutations(&self) -> Vec<Vec<u8>> {
-        use noise::permutationtable::{NoiseHasher, PermutationTable};
         (1..=4)
             .map(|channel| {
                 let table = PermutationTable::new(self.seed.wrapping_add(channel) as u32);
@@ -79,6 +189,68 @@ impl GroundGenerationConfig {
     pub fn classify(&self, properties: GroundProperties) -> &TerrainId {
         let h = properties.height;
         let m = properties.moisture;
+        if self.biome_rules == Some(BiomeRules::HeightMoistureWaterBandsV3) {
+            return match (h, m) {
+                (96.., _) => &self.profile.wall,
+                (0..=30, 61..=70) => &self.profile.swamp,
+                (0..=30, 81..=98) => &self.profile.pond,
+                (0..=30, _) => &self.profile.valley,
+                (_, 0..=60) => &self.profile.grassland,
+                (_, 61..=80) => &self.profile.wetland,
+                _ => &self.profile.pond,
+            };
+        }
+        let pond_max = match self.biome_rules {
+            Some(BiomeRules::HeightMoistureWaterBands) => Some(94),
+            Some(BiomeRules::HeightMoistureWaterBandsV2) => Some(98),
+            Some(BiomeRules::HeightMoistureWaterBandsV4) => Some(100),
+            _ => None,
+        };
+        if let Some(pond_max) = pond_max {
+            return match (h, m) {
+                (96.., _) => &self.profile.wall,
+                (_, 81..) if m <= pond_max => &self.profile.pond,
+                (0..=30, 0..=60) => &self.profile.valley,
+                (0..=30, _) => &self.profile.swamp,
+                (_, 0..=60) => &self.profile.grassland,
+                _ => &self.profile.wetland,
+            };
+        }
+        if self.biome_rules == Some(BiomeRules::HeightMoisture) {
+            return match (h, m) {
+                (0..=30, 0..=70) => &self.profile.valley,
+                (0..=30, 71..=90) => &self.profile.swamp,
+                (0..=30, _) => &self.profile.pond,
+                (31..=95, 0..=60) => &self.profile.grassland,
+                (31..=95, _) => &self.profile.wetland,
+                _ => &self.profile.wall,
+            };
+        }
+        if self.elevation_biomes {
+            return if h <= 4 {
+                if m >= 45 {
+                    &self.profile.pond
+                } else {
+                    &self.profile.valley
+                }
+            } else if h <= 12 {
+                if m >= 68 {
+                    &self.profile.swamp
+                } else {
+                    &self.profile.valley
+                }
+            } else if h >= 85 {
+                if m >= 70 {
+                    &self.profile.wall
+                } else {
+                    &self.profile.cliff
+                }
+            } else if m >= 75 {
+                &self.profile.wetland
+            } else {
+                &self.profile.grassland
+            };
+        }
         if h <= 10 {
             if m <= 90 {
                 &self.profile.cliff
@@ -102,6 +274,117 @@ impl GroundGenerationConfig {
         } else {
             &self.profile.wall
         }
+    }
+}
+
+// Same 2D lattice and interpolation as noise-rs 0.9, without the final clamp.
+// Taking a derivative after clamping would turn out-of-range peaks into flat plateaus.
+fn unclamped_perlin_2d([x, y]: [f64; 2], table: &PermutationTable) -> f64 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (dx, dy) = (x - ix, y - iy);
+    let (ix, iy) = ((ix as i64 & 255) as isize, (iy as i64 & 255) as isize);
+    let dot = |ox: isize, oy: isize| {
+        let hash = table.hash(&[ix + ox, iy + oy]);
+        let (x, y) = (dx - ox as f64, dy - oy as f64);
+        (if hash & 1 == 0 { x } else { -x }) + (if hash & 2 == 0 { y } else { -y })
+    };
+    let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let mix = |a: f64, b: f64, t: f64| b * t + a * (1.0 - t);
+    let (fx, fy) = (fade(dx), fade(dy));
+    mix(mix(dot(0, 0), dot(0, 1), fy), mix(dot(1, 0), dot(1, 1), fy), fx)
+        * (2.0 / std::f64::consts::SQRT_2)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+struct GroundSampler {
+    config: GroundGenerationConfig,
+    #[serde(skip)]
+    tables: [PermutationTable; 4],
+}
+
+impl GroundSampler {
+    fn new(config: GroundGenerationConfig) -> Self {
+        let tables = std::array::from_fn(|index| {
+            PermutationTable::new(config.seed.wrapping_add(index as u64 + 1) as u32)
+        });
+        Self { config, tables }
+    }
+
+    fn sample(&self, position: MapPosition, index: usize) -> u8 {
+        let config = &self.config;
+        let settings = config.channels.as_ref().map(|channels| &channels[index]);
+        let source = config.noise_source(index);
+        let channel = (source + 1) as f64;
+        let scale_x = f64::from(
+            settings
+                .map_or(config.noise_scale_px, |s| s.scale_x_px)
+                .max(1),
+        );
+        let scale_y = f64::from(
+            settings
+                .map_or(config.noise_scale_px, |s| s.scale_y_px)
+                .max(1),
+        );
+        let x = f64::from(position.x) / scale_x;
+        let y = f64::from(position.y) / scale_y;
+        let blended = |axis: Option<usize>| {
+            const STEP: f64 = 1.0 / 32.0;
+            let noise = |frequency| {
+                let point = [x * frequency + channel * 17.13, y * frequency - channel * 9.71];
+                let table = &self.tables[source];
+                if let Some(axis) = axis {
+                    let (mut plus, mut minus) = (point, point);
+                    plus[axis] += STEP;
+                    minus[axis] -= STEP;
+                    (unclamped_perlin_2d(plus, table) - unclamped_perlin_2d(minus, table))
+                        / (2.0 * STEP)
+                } else {
+                    perlin_2d(point.into(), table)
+                }
+            };
+            let mut raw = noise(1.0);
+            if let Some(s) = settings.filter(|s| s.octaves > 1 && s.amplitude_multiplier > 0.0) {
+                let frequency_step = s.frequency_multiplier.clamp(0.25, 4.0);
+                let amplitude_step = s.amplitude_multiplier.clamp(0.0, 2.0);
+                let (mut frequency, mut weight, mut total_weight) = (1.0, 1.0, 1.0);
+                for _ in 1..s.octaves.min(8) {
+                    frequency *= frequency_step;
+                    weight *= amplitude_step;
+                    // Chain rule for derivatives of the scaled layers. Normalize by
+                    // the effective weights so high frequencies do not saturate.
+                    let effective_weight = if axis.is_some() { weight * frequency } else { weight };
+                    raw += noise(frequency) * effective_weight;
+                    total_weight += effective_weight;
+                }
+                raw /= total_weight;
+            }
+            raw
+        };
+        let value = match settings.map_or(NoiseShape::Smooth, |s| s.shape) {
+            NoiseShape::Smooth => blended(None),
+            NoiseShape::Valleys => blended(None).abs() * 2.0 - 1.0,
+            NoiseShape::Ridges => 1.0 - blended(None).abs() * 2.0,
+            NoiseShape::Slope => (blended(Some(0)).hypot(blended(Some(1))) / 3.0).min(1.0) * 2.0 - 1.0,
+            NoiseShape::DirectionalSlope => (blended(Some(0)) / 2.5).clamp(-1.0, 1.0),
+        };
+        let rounded = ((value + 1.0) * 50.0).round().clamp(0.0, 100.0) as i32;
+        let variation =
+            i32::from(settings.map_or(config.variation_percent, |s| s.variation_percent));
+        let bias = i32::from(settings.map_or(0, |s| s.bias_percent));
+        (50 + (rounded - 50) * variation / 100 + bias).clamp(0, 100) as u8
+    }
+}
+
+impl PartialEq for GroundSampler {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+    }
+}
+
+impl<'de> Deserialize<'de> for GroundSampler {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        GroundGenerationConfig::deserialize(deserializer).map(Self::new)
     }
 }
 
@@ -181,8 +464,13 @@ pub struct TerrainLayer {
 /// 一个逻辑上无限的世界。
 ///
 /// 未被任何区域覆盖的坐标使用 `default_terrain`。区域按写入顺序覆盖，后写入者优先。
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct World {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_point: Option<MapPosition>,
+    /// Number of successfully committed simulation ticks.
+    #[serde(default)]
+    pub tick: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tutorial: Option<crate::tutorial::TutorialRuntime>,
     #[serde(default)]
@@ -195,12 +483,14 @@ pub struct World {
     default_terrain: TerrainId,
     terrain_layers: Vec<TerrainLayer>,
     #[serde(default)]
-    ground: Option<GroundGenerationConfig>,
+    ground: Option<GroundSampler>,
 }
 
 impl World {
     pub(crate) fn new(default_terrain: TerrainId, terrain_layers: Vec<TerrainLayer>) -> Self {
         Self {
+            tick: 0,
+            spawn_point: None,
             tutorial: None,
             matter: Default::default(),
             ai_full_visibility: false,
@@ -212,7 +502,7 @@ impl World {
     }
 
     pub(crate) fn with_ground(mut self, ground: GroundGenerationConfig) -> Self {
-        self.ground = Some(ground);
+        self.ground = Some(GroundSampler::new(ground));
         self
     }
 
@@ -228,45 +518,36 @@ impl World {
         }
         if let Some(ground) = &self.ground {
             if ground
+                .config
                 .area
                 .as_ref()
                 .is_some_and(|area| !area.contains(position))
             {
                 return &self.default_terrain;
             }
-            return ground.classify(self.ground_properties(position));
+            return ground.config.classify(GroundProperties {
+                height: ground.sample(position, 0),
+                moisture: ground.sample(position, 1),
+                ..GroundProperties::default()
+            });
         }
         &self.default_terrain
     }
 
     pub fn ground_properties(&self, position: MapPosition) -> GroundProperties {
-        self.ground
-            .as_ref()
-            .map_or(GroundProperties::default(), |config| {
-                let sample = |channel: u32| -> u8 {
-                    let seed = config.seed.wrapping_add(u64::from(channel)) as u32;
-                    let perlin = Perlin::new(seed);
-                    let scale = f64::from(config.noise_scale_px.max(1));
-                    let value = perlin.get([
-                        f64::from(position.x) / scale + f64::from(channel) * 17.13,
-                        f64::from(position.y) / scale - f64::from(channel) * 9.71,
-                    ]);
-                    (((value + 1.0) * 50.0).round().clamp(0.0, 100.0)) as u8
-                };
-                let vary = config.variation_percent as u16;
-                let adjust =
-                    |v: u8| ((50 + ((v as i16 - 50) * vary as i16 / 100)).clamp(0, 100)) as u8;
-                GroundProperties {
-                    height: adjust(sample(1)),
-                    moisture: adjust(sample(2)),
-                    nutrients: adjust(sample(3)),
-                    temperature: adjust(sample(4)),
-                }
-            })
+        let Some(ground) = &self.ground else {
+            return GroundProperties::default();
+        };
+        GroundProperties {
+            height: ground.sample(position, 0),
+            moisture: ground.sample(position, 1),
+            nutrients: ground.sample(position, 2),
+            temperature: ground.sample(position, 3),
+        }
     }
 
     pub fn ground_config(&self) -> Option<&GroundGenerationConfig> {
-        self.ground.as_ref()
+        self.ground.as_ref().map(|ground| &ground.config)
     }
 
     pub fn default_terrain(&self) -> &TerrainId {
@@ -275,5 +556,18 @@ impl World {
 
     pub fn terrain_layers(&self) -> &[TerrainLayer] {
         &self.terrain_layers
+    }
+}
+
+impl PartialEq for World {
+    fn eq(&self, other: &Self) -> bool {
+        self.spawn_point == other.spawn_point
+            && self.tutorial == other.tutorial
+            && self.matter == other.matter
+            && self.ai_full_visibility == other.ai_full_visibility
+            && self.organisms == other.organisms
+            && self.default_terrain == other.default_terrain
+            && self.terrain_layers == other.terrain_layers
+            && self.ground == other.ground
     }
 }

@@ -85,7 +85,7 @@ cargo run
 
 世界存档位于所加载的 `config.toml` 同级的 `data/worlds`，模型文件位于 `data/organism_models`。从仓库根目录或 `server` 目录启动都会找到 `server/config.toml` 并使用同一数据目录；也可用 `LIFE_PAPER_CONFIG` 指定配置文件路径。启动日志会显示配置和数据目录的绝对路径。重启后世界默认暂停，仍可在列表中查询、读取地层和生物，恢复后继续参与游戏循环。
 
-实例代码保存在 `data/organism_instances`，入口为 `main.py` 中的 `main(game)`，可在世界的生物列表中打开编辑，世界模拟时每 tick 自动运行。Python 调用器默认关闭，开启配置、接口与执行限制见 [生物 AI 文档](common/ai.md)。
+实例代码保存在 `data/worlds/{世界UUID}/organisms`，入口为 `main.py` 中的 `main(game)`，可在世界的生物列表中打开编辑，世界模拟时每 tick 自动运行。Python 调用器默认关闭，开启配置、接口与执行限制见 [生物 AI 文档](common/ai.md)。
 
 默认 API 地址为：
 
@@ -124,6 +124,12 @@ npx tauri build
 ```
 
 `tauri dev` 和 `tauri build` 会先编译本地 `game-server` 引擎，并按目标平台生成 sidecar，再构建前端。安装包自动包含引擎，安装后无需另外复制游戏服即可运行单人和教程世界。调试构建使用调试版引擎，生产构建使用 release 引擎；交叉编译需先安装相应 Rust target 和链接工具。教程脚本仍需要系统中的 Python 3。
+
+修改地形生成等服务端逻辑后，仅执行 `npm run build` 不会更新桌面端的本地引擎。退出旧桌面客户端，再从 `client/` 执行 `npm run desktop`；也可用 `npm run tauri -- build --debug --no-bundle` 只重新构建，不启动应用。地形默认参数的调整只影响新建世界，当前目录格式的已有世界继续使用存档中的地层参数。
+
+**存档升级提示：** 旧版平铺的 `worlds/<world_id>.json` 不会自动迁移或加载。升级前请停服备份，详见[存档迁移与目录独占说明](common/deployment.md#存档迁移)。
+
+先准备好 `pngjs` 依赖，在仓库根目录运行 `node client/scripts/terrain-preview.mjs` 生成测试数据，再运行 `node client/tests/local-world-generation.cjs` 可检查桌面调试目录里的引擎是否按当前默认参数创建种子 101 的普通和平地世界。
 
 客户端结构：
 

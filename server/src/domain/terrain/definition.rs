@@ -48,6 +48,8 @@ pub struct TerrainDefinition {
     pub slows_movement: bool,
     pub blocks_movement: bool,
     #[serde(default)]
+    pub visibility: TerrainVisibility,
+    #[serde(default)]
     pub linear_damping: Option<f64>,
     #[serde(default)]
     pub angular_damping: Option<f64>,
@@ -62,6 +64,15 @@ pub struct TerrainDefinition {
 
 fn air_available() -> bool {
     true
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerrainVisibility {
+    #[default]
+    Normal,
+    SlightlyRestricted,
+    Restricted,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

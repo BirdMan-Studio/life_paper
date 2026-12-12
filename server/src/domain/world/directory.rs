@@ -34,7 +34,7 @@ pub struct WorldInstance {
     pub id: Uuid,
     pub owner_user_id: i64,
     pub kind: WorldKind,
-    pub name: String,
+    name: Mutex<String>,
     pub level_id: String,
     is_tutorial: bool,
     world: Mutex<Option<Arc<World>>>,
@@ -42,6 +42,7 @@ pub struct WorldInstance {
 }
 
 impl WorldInstance {
+    pub fn name(&self) -> String { self.name.lock().expect("world name poisoned").clone() }
     pub fn is_tutorial(&self) -> bool {
         self.is_tutorial
     }
@@ -81,6 +82,9 @@ struct DirectoryState {
 /// Shared directory for live worlds and persisted snapshots.
 pub struct WorldDirectory {
     terrains: Arc<TerrainRegistry>,
+    recorder: Option<crate::game::replay::Recorder>,
+    // Fields drop in declaration order: drain the recorder before releasing the lease.
+    _storage_lease: Option<fs::File>,
     storage_dir: Option<PathBuf>,
     state: Mutex<DirectoryState>,
 }
@@ -96,6 +100,8 @@ impl WorldDirectory {
     pub fn new(terrains: Arc<TerrainRegistry>) -> Self {
         Self {
             terrains,
+            recorder: None,
+            _storage_lease: None,
             storage_dir: None,
             state: Mutex::new(DirectoryState {
                 worlds: BTreeMap::new(),
@@ -104,7 +110,29 @@ impl WorldDirectory {
         }
     }
 
-    pub fn new_with_storage(
+    /// Acquire before loading snapshots or starting replay cleanup. Never unlink
+    /// the lock file: the OS releases the lock when the process exits.
+    pub fn open_exclusive(
+        terrains: Arc<TerrainRegistry>,
+        storage_dir: PathBuf,
+    ) -> std::io::Result<Self> {
+        fs::create_dir_all(&storage_dir)?;
+        let lease = fs::File::options().create(true).truncate(false).read(true).write(true)
+            .open(storage_dir.join(".server.lock"))?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock, "该世界被其它客户端或服务端占用",
+            )),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let mut directory = Self::new_with_storage(terrains, storage_dir)
+            .map_err(std::io::Error::other)?;
+        directory._storage_lease = Some(lease);
+        Ok(directory)
+    }
+
+    pub(crate) fn new_with_storage(
         terrains: Arc<TerrainRegistry>,
         storage_dir: impl Into<PathBuf>,
     ) -> Result<Self, WorldDirectoryError> {
@@ -117,27 +145,28 @@ impl WorldDirectory {
         };
         for entry in fs::read_dir(&storage_dir).map_err(WorldDirectoryError::Storage)? {
             let entry = entry.map_err(WorldDirectoryError::Storage)?;
-            if entry
-                .path()
-                .extension()
-                .and_then(|extension| extension.to_str())
-                != Some("json")
-            {
-                continue;
-            }
-            let data = fs::read(entry.path()).map_err(WorldDirectoryError::Storage)?;
+            if !entry.file_type().map_err(WorldDirectoryError::Storage)?.is_dir() { continue; }
+            let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {continue};
+            if entry.file_name() != std::ffi::OsString::from(id.to_string()) { continue; }
+            let path = entry.path().join("world.json");
+            if !path.try_exists().map_err(WorldDirectoryError::Storage)? { continue; }
+            if !fs::symlink_metadata(&path).map_err(WorldDirectoryError::Storage)?.is_file() { continue; }
+            let data = fs::read(path).map_err(WorldDirectoryError::Storage)?;
             let snapshot: PersistedWorld =
                 serde_json::from_slice(&data).map_err(WorldDirectoryError::Serialization)?;
+            if snapshot.id != id {
+                return Err(WorldDirectoryError::Storage(std::io::Error::other("world folder ID mismatch")));
+            }
             let is_tutorial = snapshot.is_tutorial || snapshot.level_id == "tutorial";
             let instance = Arc::new(WorldInstance {
                 id: snapshot.id,
                 owner_user_id: snapshot.owner_user_id,
                 kind: snapshot.kind,
-                name: if snapshot.name.is_empty() {
+                name: Mutex::new(if snapshot.name.is_empty() {
                     default_world_name(is_tutorial, &snapshot.level_id)
                 } else {
                     snapshot.name.clone()
-                },
+                }),
                 level_id: snapshot.level_id.clone(),
                 is_tutorial,
                 world: Mutex::new(None),
@@ -152,6 +181,8 @@ impl WorldDirectory {
         }
         Ok(Self {
             terrains,
+            _storage_lease: None,
+            recorder: Some(crate::game::replay::Recorder::start(storage_dir.clone()).map_err(WorldDirectoryError::Storage)?),
             storage_dir: Some(storage_dir),
             state: Mutex::new(persisted_state),
         })
@@ -194,23 +225,44 @@ impl WorldDirectory {
         level_id: &str,
         name: &str,
     ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
-        let definition = crate::tutorial::find(tutorial_id).ok_or(WorldDirectoryError::InvalidLevelId)?;
-        let mut tutorial_world = crate::tutorial::build_map(&definition, &self.terrains).map_err(WorldDirectoryError::Generation)?;
+        let definition =
+            crate::tutorial::find(tutorial_id).ok_or(WorldDirectoryError::InvalidLevelId)?;
+        let mut tutorial_world = crate::tutorial::build_map(&definition, &self.terrains)
+            .map_err(WorldDirectoryError::Generation)?;
         tutorial_world.tutorial = Some(crate::tutorial::TutorialRuntime::new(definition));
         self.import_tutorial_world(user_id, level_id, name, tutorial_world)
     }
 
-    pub fn import_tutorial_world(&self, user_id: i64, level_id: &str, name: &str, tutorial_world: World) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
+    pub fn import_tutorial_world(
+        &self,
+        user_id: i64,
+        level_id: &str,
+        name: &str,
+        tutorial_world: World,
+    ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
         let key = (user_id, level_id.to_owned());
         let mut state = self.state.lock().expect("world directory lock poisoned");
         if let Some(world_id) = state.tutorial_by_user_and_level.get(&key) {
-            if let Some(world) = state.worlds.get(world_id) { return Ok(Arc::clone(world)); }
+            if let Some(world) = state.worlds.get(world_id) {
+                return Ok(Arc::clone(world));
+            }
         }
-        let world = Self::create_world_locked(&mut state, &self.terrains, user_id, WorldKind::PlayerCreated, name, level_id, true)?;
+        let world = Self::create_world_locked(
+            &mut state,
+            &self.terrains,
+            user_id,
+            WorldKind::PlayerCreated,
+            name,
+            level_id,
+            true,
+        )?;
         *world.world.lock().expect("world runtime lock poisoned") = Some(Arc::new(tutorial_world));
         let persisted = self.persist_created_world(&world);
         drop(state);
-        if let Err(error) = persisted { self.remove_world(world.id); return Err(error); }
+        if let Err(error) = persisted {
+            self.remove_world(world.id);
+            return Err(error);
+        }
         Ok(world)
     }
 
@@ -230,6 +282,24 @@ impl WorldDirectory {
         name: impl Into<String>,
         full_visibility: bool,
     ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
+        self.create_configured_player_world(user_id, level_id, name, full_visibility, None)
+    }
+
+    pub fn create_configured_player_world(
+        &self,
+        user_id: i64,
+        level_id: impl Into<String>,
+        name: impl Into<String>,
+        full_visibility: bool,
+        settings: Option<(u64, bool, Option<super::MapPosition>)>,
+    ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
+        let configured = settings
+            .map(|(seed, flat, spawn_point)| {
+                let mut world = super::generator::generate_world(&self.terrains, seed, Some(flat))?;
+                world.spawn_point = spawn_point;
+                Ok::<_, WorldGenerationError>(world)
+            })
+            .transpose()?;
         let mut state = self.state.lock().expect("world directory lock poisoned");
         let level_id = level_id.into();
         let level_id = level_id.trim().to_owned();
@@ -250,7 +320,11 @@ impl WorldDirectory {
             .expect("world runtime lock poisoned")
             .as_mut()
         {
-            Arc::make_mut(runtime).ai_full_visibility = full_visibility;
+            let runtime = Arc::make_mut(runtime);
+            if let Some(configured) = configured {
+                *runtime = configured;
+            }
+            runtime.ai_full_visibility = full_visibility;
         }
         drop(state);
         if let Err(error) = self.persist_created_world(&world) {
@@ -270,8 +344,9 @@ impl WorldDirectory {
                 .tutorial_by_user_and_level
                 .retain(|_, id| *id != world_id);
         }
-        if let Some(path) = self.snapshot_path(world_id) {
-            if let Err(error) = fs::remove_file(path)
+        if let Some(path) = self.world_dir(world_id) {
+            let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+            if let Err(error) = fs::remove_dir_all(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(target: "world", %error, %world_id, "failed to remove rolled-back world snapshot");
@@ -326,8 +401,9 @@ impl WorldDirectory {
             return Ok(false);
         };
         let mut runtime = world.world.lock().expect("world runtime lock poisoned");
-        if let Some(path) = self.snapshot_path(world_id) {
-            match fs::remove_file(path) {
+        if let Some(path) = self.world_dir(world_id) {
+            let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+            match fs::remove_dir_all(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -397,6 +473,19 @@ impl WorldDirectory {
         }
     }
 
+    pub fn read_replay(
+        &self, id: Uuid, user: i64, tick: u64, count: Option<u64>,
+    ) -> std::io::Result<serde_json::Value> {
+        let (Some(dir), Some(recorder)) = (&self.storage_dir, &self.recorder) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let _guard = recorder.read_guard(id);
+        match count {
+            Some(count) => crate::game::replay::playback_batch(dir, id, user, tick, count),
+            None => crate::game::replay::playback(dir, id, user, tick),
+        }
+    }
+
     pub fn list_organisms(
         &self,
         world_id: Uuid,
@@ -428,9 +517,24 @@ impl WorldDirectory {
             None => self.load_snapshot(world_id)?,
         };
         if let Some(tutorial) = updated.tutorial.as_mut() {
-            let components = organism.composition.components.values().map(|part| part.component.as_str().to_owned()).collect();
+            let components = organism
+                .composition
+                .components
+                .values()
+                .map(|part| part.component.as_str().to_owned())
+                .collect();
             tutorial.trigger("organism_created", &components);
-            if organism.component_states.values().any(|part| part.container.non_gas_contents_mg.values().any(|mass| *mass > 0.0) || part.container.gas_contents_ul.values().any(|volume| *volume > 0)) {
+            if organism.component_states.values().any(|part| {
+                part.container
+                    .non_gas_contents_mg
+                    .values()
+                    .any(|mass| *mass > 0.0)
+                    || part
+                        .container
+                        .gas_contents_ul
+                        .values()
+                        .any(|volume| *volume > 0)
+            }) {
                 tutorial.trigger("container_changed", &components);
             }
         }
@@ -529,11 +633,14 @@ impl WorldDirectory {
             );
         }
         updated.matter = matter;
+        updated.tick = updated.tick.saturating_add(1);
         crate::tutorial::observe_tick(snapshot, &mut updated);
         self.save_snapshot(&world, &updated)?;
-        if runtime.is_some() {
-            *runtime = Some(Arc::new(updated));
+        let updated = Arc::new(updated);
+        if let Some(recorder) = &self.recorder {
+            recorder.enqueue(world_id, updated.clone());
         }
+        *runtime = Some(updated);
         Ok(true)
     }
 
@@ -543,8 +650,18 @@ impl WorldDirectory {
         organism: &mut crate::domain::organism::OrganismInstance,
     ) -> Result<(), WorldDirectoryError> {
         let world = self.read_world(world_id, organism.owner_user_id)?;
+        if let Some(position) = world.spawn_point {
+            organism.position = position;
+            return if crate::game::dynamics::can_place(organism, &world, &self.terrains) {
+                Ok(())
+            } else {
+                Err(WorldDirectoryError::BlockedSpawnPoint)
+            };
+        }
         if let Some(tutorial) = &world.tutorial {
-            if let Ok(position) = serde_json::from_value(tutorial.definition["map"]["spawn"].clone()) {
+            if let Ok(position) =
+                serde_json::from_value(tutorial.definition["map"]["spawn"].clone())
+            {
                 organism.position = position;
             }
         }
@@ -566,8 +683,9 @@ impl WorldDirectory {
             let mut runtime = world.world.lock().expect("world runtime lock poisoned");
             world.pause();
             *runtime = None;
-            if let Some(path) = self.snapshot_path(world_id) {
-                if let Err(error) = fs::remove_file(path)
+            if let Some(path) = self.world_dir(world_id) {
+                let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+                if let Err(error) = fs::remove_dir_all(path)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
                     tracing::warn!(target: "world", %error, %world_id, "failed to remove world snapshot");
@@ -618,7 +736,7 @@ impl WorldDirectory {
             id: Uuid::new_v4(),
             owner_user_id: user_id,
             kind,
-            name: name.to_owned(),
+            name: Mutex::new(name.to_owned()),
             level_id: level_id.to_owned(),
             is_tutorial,
             world: Mutex::new(Some(Arc::new(generate_basic_world(terrains)?))),
@@ -640,10 +758,16 @@ impl WorldDirectory {
         Ok(())
     }
 
+    fn world_dir(&self, id: Uuid) -> Option<PathBuf> {
+        self.storage_dir.as_ref().map(|dir| dir.join(id.to_string()))
+    }
+
+    pub fn instance_dir(&self, id: Uuid, fallback: &std::path::Path) -> PathBuf {
+        self.world_dir(id).map(|dir| dir.join("organisms")).unwrap_or_else(|| fallback.to_owned())
+    }
+
     fn snapshot_path(&self, world_id: Uuid) -> Option<PathBuf> {
-        self.storage_dir
-            .as_ref()
-            .map(|directory| directory.join(format!("{world_id}.json")))
+        self.world_dir(world_id).map(|dir|dir.join("world.json"))
     }
 
     fn save_snapshot(
@@ -651,14 +775,37 @@ impl WorldDirectory {
         world: &WorldInstance,
         runtime: &World,
     ) -> Result<(), WorldDirectoryError> {
+        self.save_named_snapshot(world, runtime, world.name())
+    }
+
+    pub fn rename_local(&self, id: Uuid, user: i64, name: &str) -> Result<(), WorldDirectoryError> {
+        let name = name.trim();
+        if name.is_empty() { return Err(WorldDirectoryError::InvalidWorldName); }
+        if name.chars().count() > MAX_WORLD_NAME_LENGTH { return Err(WorldDirectoryError::WorldNameTooLong); }
+        let state = self.state.lock().expect("world directory lock poisoned");
+        let world = state.worlds.get(&id).ok_or(WorldDirectoryError::WorldNotFound)?;
+        if world.owner_user_id != user || world.is_tutorial { return Err(WorldDirectoryError::Forbidden); }
+        let runtime = world.world.lock().expect("world runtime lock poisoned");
+        let disk;
+        let snapshot = match runtime.as_deref() {
+            Some(current) => current,
+            None => { disk = self.load_snapshot(id)?; &disk }
+        };
+        self.save_named_snapshot(world, snapshot, name.to_owned())?;
+        *world.name.lock().expect("world name poisoned") = name.to_owned();
+        Ok(())
+    }
+
+    fn save_named_snapshot(&self, world: &WorldInstance, runtime: &World, name: String) -> Result<(), WorldDirectoryError> {
         let Some(path) = self.snapshot_path(world.id) else {
             return Ok(());
         };
+        fs::create_dir_all(path.parent().unwrap().join("organisms")).map_err(WorldDirectoryError::Storage)?;
         let snapshot = PersistedWorld {
             id: world.id,
             owner_user_id: world.owner_user_id,
             kind: world.kind,
-            name: world.name.clone(),
+            name,
             level_id: world.level_id.clone(),
             is_tutorial: world.is_tutorial,
             status: WorldStatus::Paused,
@@ -681,7 +828,7 @@ impl WorldDirectory {
         let data = fs::read(path).map_err(WorldDirectoryError::Storage)?;
         let snapshot: PersistedWorld =
             serde_json::from_slice(&data).map_err(WorldDirectoryError::Serialization)?;
-        let mut world = snapshot.world;
+        let mut world = super::generator::upgrade_normal_world(snapshot.world, &self.terrains);
         for organism in world.organisms.values_mut() {
             organism.composition.id = organism.id;
             organism.composition.program_id =
@@ -707,6 +854,7 @@ struct PersistedWorld {
 
 #[derive(Debug)]
 pub enum WorldDirectoryError {
+    BlockedSpawnPoint,
     WorldNotFound,
     Forbidden,
     Generation(WorldGenerationError),
@@ -723,6 +871,7 @@ pub enum WorldDirectoryError {
 impl fmt::Display for WorldDirectoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BlockedSpawnPoint => formatter.write_str("fixed spawn point is blocked"),
             Self::WorldNotFound => formatter.write_str("world not found"),
             Self::Forbidden => formatter.write_str("world access forbidden"),
             Self::Generation(error) => write!(formatter, "failed to generate world: {error}"),
@@ -758,12 +907,33 @@ mod tests {
     use crate::domain::create_default_terrain_registry;
 
     #[test]
+    fn exclusive_directory_allows_reopening_after_release() {
+        let root = std::env::temp_dir().join(format!("world-lease-{}", Uuid::new_v4()));
+        let terrains = Arc::new(create_default_terrain_registry().unwrap());
+        let open = |name: &str| WorldDirectory::open_exclusive(terrains.clone(), root.join(name));
+        let owner = open("singleplayer").unwrap();
+        let other = open("tutorial").unwrap();
+        let error = open("singleplayer").err().expect("second owner");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), "该世界被其它客户端或服务端占用");
+        drop(owner);
+        drop(open("singleplayer").unwrap());
+        drop(other);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn account_removal_waits_for_snapshot_writer_and_does_not_restore_deleted_worlds() {
         let root = std::env::temp_dir().join(format!("life-delete-{}", Uuid::new_v4()));
         let terrains = Arc::new(create_default_terrain_registry().unwrap());
-        let directory = Arc::new(WorldDirectory::new_with_storage(terrains.clone(), &root).unwrap());
-        let world = directory.create_player_world(7, "deleted", "basic").unwrap();
-        let retained = directory.create_player_world(8, "retained", "basic").unwrap();
+        let directory =
+            Arc::new(WorldDirectory::new_with_storage(terrains.clone(), &root).unwrap());
+        let world = directory
+            .create_player_world(7, "deleted", "basic")
+            .unwrap();
+        let retained = directory
+            .create_player_world(8, "retained", "basic")
+            .unwrap();
         let runtime = world.world.lock().unwrap();
         let snapshot = runtime.as_ref().unwrap().clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -777,7 +947,10 @@ mod tests {
             })
         };
         started_rx.recv().unwrap();
-        assert!(matches!(done_rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
         directory.save_snapshot(&world, &snapshot).unwrap();
         drop(runtime);
         worker.join().unwrap();
@@ -1267,13 +1440,13 @@ mod tests {
             .create_player_world(7, "custom", "Saved world")
             .unwrap();
         let original = directory.read_world(tutorial.id, 7).unwrap();
-        let original_snapshot = fs::read(storage.join(format!("{}.json", tutorial.id))).unwrap();
+        let original_snapshot = fs::read(storage.join(tutorial.id.to_string()).join("world.json")).unwrap();
         drop(directory);
 
         let restarted = WorldDirectory::new_with_storage(terrains, &storage).unwrap();
         assert_eq!(restarted.list_for_user(7).len(), 2);
         assert!(restarted.list_for_user(8).is_empty());
-        assert_eq!(restarted.get(player.id).unwrap().name, "Saved world");
+        assert_eq!(restarted.get(player.id).unwrap().name(), "Saved world");
         assert!(restarted.get(tutorial.id).unwrap().world().is_none());
         let loaded = restarted.read_world(tutorial.id, 7).unwrap();
         assert_eq!(loaded.ground_config(), original.ground_config());
@@ -1302,7 +1475,7 @@ mod tests {
         assert_eq!(restarted.get_or_create_tutorial(7).unwrap().id, tutorial.id);
         assert_eq!(restarted.list_for_user(7).len(), 2);
         assert_eq!(
-            fs::read(storage.join(format!("{}.json", tutorial.id))).unwrap(),
+            fs::read(storage.join(tutorial.id.to_string()).join("world.json")).unwrap(),
             original_snapshot
         );
         restarted
@@ -1330,7 +1503,7 @@ mod tests {
         assert_eq!(directory.list_for_user(8).len(), 1);
         assert_eq!(first.kind, WorldKind::PlayerCreated);
         assert_eq!(first.level_id, "tutorial");
-        assert_eq!(first.world().unwrap().terrain_layers().len(), 3);
+        assert_eq!(first.world().unwrap().terrain_layers().len(), 2);
         assert_eq!(directory.active_worlds().len(), 2);
 
         first.pause();
@@ -1372,6 +1545,8 @@ mod tests {
         let terrains = Arc::new(create_default_terrain_registry().unwrap());
         let directory = WorldDirectory {
             terrains,
+            recorder: None,
+            _storage_lease: None,
             storage_dir: Some(storage_path.clone()),
             state: Mutex::new(DirectoryState {
                 worlds: BTreeMap::new(),

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Life Paper · 四路噪声调参</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#23352f;background:#f2f5f4;font:14px system-ui,sans-serif;letter-spacing:0}main{max-width:1480px;margin:auto;padding:20px}h1{font-size:24px;margin:0}h2{font-size:18px;margin:24px 0 12px}h3{font-size:15px;margin:0 0 8px}header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:16px;flex-wrap:wrap}button,select,input{font:inherit;accent-color:#277862}button,select{border:1px solid #c4d1ca;border-radius:4px;padding:7px 10px;background:#fff;color:inherit}button{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #b17629;outline-offset:2px}button:hover{background:#e7efeb}.commands{display:flex;gap:8px;flex-wrap:wrap}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px;align-items:start}.map-wrap{min-width:0}.map-viewport{position:relative;overflow:hidden;width:100%;aspect-ratio:1;background:#dde5e0;touch-action:none;cursor:grab}.map-viewport:active{cursor:grabbing}.map{display:block;width:100%;height:100%;image-rendering:pixelated;background:#dde5e0}.map-navigation{position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:2px;padding:3px;background:#23352fcc;color:#fff;border:1px solid #ffffff55;border-radius:6px;box-shadow:0 2px 8px #0004}.map-navigation button{width:30px;height:30px;padding:0;border:0;background:transparent;color:#fff;border-radius:3px}.map-navigation button:hover{background:#ffffff2b}.map-navigation button:disabled{opacity:.4}.map-zoom{width:48px;text-align:center;font:11px monospace}aside{border-left:1px solid #d0dcd4;padding-left:20px;min-width:0}label{display:block;font-size:13px;color:#52645b;margin:12px 0 6px}select{width:100%}.toolbar{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.toolbar label{margin-top:0}.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid #b5c9bd;margin:18px 0 8px}.tabs button{border:0;border-radius:0;background:transparent;padding:10px 0;border-bottom:3px solid transparent}.tabs button[aria-selected=true]{border-bottom-color:#277862;color:#19634e;font-weight:600}.control{margin:12px 0}.control label{margin:0 0 5px}.control-row{display:grid;grid-template-columns:minmax(0,1fr) 80px;gap:10px;align-items:center}input[type=range]{width:100%;min-width:0}input[type=number]{width:80px;border:1px solid #c4d1ca;border-radius:3px;background:#fff;padding:5px;font-variant-numeric:tabular-nums}.checks{display:flex;gap:16px;margin:16px 0}.checks label{margin:0;display:flex;align-items:center;gap:5px}.stats{font-variant-numeric:tabular-nums;display:grid;grid-template-columns:1fr 1fr;gap:6px 16px}.stats span{display:flex;justify-content:space-between;gap:8px}.legend{display:flex;flex-wrap:wrap;gap:12px;margin:10px 0}.legend span{display:flex;align-items:center;gap:5px}.legend i{width:12px;height:12px;display:inline-block}.noise-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:14px}.noise-grid button{padding:0;background:transparent;border:0;text-align:left}.noise-grid span{display:block;margin-bottom:5px;font-size:13px}.noise-grid canvas{width:100%;aspect-ratio:1;display:block}.map-meta{display:flex;justify-content:space-between;gap:10px;margin:10px 0;color:#5d6d64;font-size:12px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}article{background:#fff;border:1px solid #d5dfd9;border-radius:4px;padding:10px;min-width:0}article img{display:block;width:100%;aspect-ratio:1}article p{font-size:12px;color:#5d6d64;margin:8px 0 0}table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:8px;border-bottom:1px solid #d5dfd9;white-space:nowrap}.table-wrap{overflow:auto}a{color:#236e58}.area{font-size:12px;color:#647269;margin:8px 0}#status{font-size:12px;color:#596d62;min-height:18px;margin-top:8px}details{margin-top:16px}summary{cursor:pointer;font-size:14px;color:#435b4e}
+.toolbar{grid-template-columns:1fr}
+#importStatus{overflow-wrap:anywhere}#importStatus:empty{display:none}
+@media(max-width:760px){main{padding:12px}.workspace{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid #d0dcd4;padding:12px 0 0}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.noise-grid{gap:8px}h1{font-size:20px}.commands button{padding:6px 8px;font-size:12px}.control-row{grid-template-columns:minmax(0,1fr) 90px}input[type=number]{width:90px}}
+</style>
+</head>
+<body><main>
+<header><h1>Life Paper · 四路噪声调参</h1><div class="commands"><button id="reset" type="button">恢复默认</button><button id="loadConfig" type="button" title="导入世界种子和四路噪声配置">导入参数 JSON</button><input id="configFile" type="file" accept=".json,application/json" hidden><button id="saveMap" type="button">导出 PNG</button><button id="saveConfig" type="button">导出参数 JSON</button></div></header>
+<p id="importStatus" class="area" role="status"></p>
+<div class="workspace">
+<div class="map-wrap">
+<div class="map-viewport"><canvas class="map" id="map" width="800" height="800" aria-label="地图预览"></canvas>
+<div class="map-navigation" role="group" aria-label="地图导航"><button id="zoomIn" type="button" aria-label="放大" title="放大">＋</button><span id="zoomValue" class="map-zoom">100%</span><button id="zoomOut" type="button" aria-label="缩小" title="缩小">−</button><button id="resetView" type="button" aria-label="回到初始视野" title="回到初始视野">⌂</button></div></div>
+<div class="map-meta"><span id="viewSize"></span><span id="coordinates"></span></div>
+<div class="legend" id="legend"></div>
+<div class="noise-grid" id="noiseGrid"></div>
+</div>
+<aside>
+<div class="toolbar"><div><label for="seed">世界种子</label><select id="seed"></select></div><div><label for="layer">显示图层</label><select id="layer"><option value="terrain">地形</option><option value="height">高度</option><option value="moisture">湿度</option><option value="nutrients">养分</option><option value="temperature">温度</option></select></div></div>
+<label for="preset">高度形态预设</label><select id="preset"><option value="custom">当前参数</option><option value="bands">谷带 · 长条</option><option value="loops">谷带 · 弯曲与闭环</option><option value="ridges">脊带 · 山脉</option><option value="slope">全向坡度</option><option value="directional-slope">横向斜率</option></select>
+<div class="tabs" id="tabs" role="tablist" aria-label="噪声通道"></div>
+<div id="channelPanel" role="tabpanel"><label for="shape">噪声形态</label><select id="shape" aria-describedby="shapeHint"><option value="smooth">平滑</option><option value="valleys">谷带</option><option value="ridges">脊带</option><option value="slope">全向坡度</option><option value="directional_slope">横向斜率</option></select><p class="area" id="shapeHint">全向坡度：越陡越亮。横向斜率：向右上升为亮，下降为暗。</p><p class="area" id="nutrientHint" hidden>养分与湿度共用种子 +2。其他参数一致时，提高养分的整体偏移会扩大同一阈值的高养分区，降低则缩小。</p><div id="controls"></div><p class="area">总层数设为 1 时只采样原始层；增加层数后，每一层按倍率调整频率及振幅。</p></div>
+<div class="checks"><label><input type="checkbox" id="grid">1000 px 网格</label><label><input type="checkbox" id="showScale" checked>比例尺</label></div>
+<h2>地形占比</h2><div class="stats" id="stats"></div><div id="status" role="status"></div>
+<details><summary>分类阈值</summary><table><tbody>
+<tr><td>谷地</td><td>高度 0–30%，湿度 0–60%</td></tr>
+<tr><td>沼泽</td><td>高度 0–30%，湿度 61–80%</td></tr>
+<tr><td>水潭</td><td>高度 0–95%，湿度 81–100%</td></tr>
+<tr><td>草地</td><td>高度 31–95%，湿度 ≤ 60%</td></tr>
+<tr><td>湿地</td><td>高度 31–95%，湿度 61–80%</td></tr>
+<tr><td>墙</td><td>高度 &gt; 95%</td></tr>
+</tbody></table></details>
+</aside>
+</div>
+<section><h2>当前视野 · 同类地形连通区域</h2><div class="table-wrap"><table><thead><tr><th>地形</th><th>宽 px</th><th>高 px</th><th>面积 百万 px²</th><th>触及边缘</th></tr></thead><tbody id="regions"></tbody></table></div><div class="area" id="areaStats"></div></section>
+<section id="comparison"><h2>噪声形态对比</h2><div class="grid" id="presets"></div></section>
+</main>
+<!--TERRAIN_SCRIPT-->
+</body></html>

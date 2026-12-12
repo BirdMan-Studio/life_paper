@@ -67,12 +67,12 @@ pub async fn run(central_only: bool) -> anyhow::Result<()> {
     let worlds = Arc::new(if central_only {
         domain::WorldDirectory::new(Arc::clone(&terrains))
     } else {
-        domain::WorldDirectory::new_with_storage(Arc::clone(&terrains), data_dir.join("worlds"))?
+        domain::WorldDirectory::open_exclusive(Arc::clone(&terrains), data_dir.join("worlds"))?
     });
     let game_worlds = Arc::clone(&worlds);
     let organism_model_storage = data_dir.join("organism_models");
     std::fs::create_dir_all(&organism_model_storage)?;
-    let organism_instance_storage = data_dir.join("organism_instances");
+    let organism_instance_storage = data_dir.join("worlds");
     if !central_only {
         std::fs::create_dir_all(&organism_instance_storage)?;
     }
@@ -298,7 +298,7 @@ pub async fn run_game() -> anyhow::Result<()> {
     let logs = crate::observability::LogStore::open(data.join("logs"))?;
     init_logging(logs.clone());
     let terrains = Arc::new(domain::create_default_terrain_registry()?);
-    let worlds = Arc::new(domain::WorldDirectory::new_with_storage(
+    let worlds = Arc::new(domain::WorldDirectory::open_exclusive(
         terrains.clone(),
         data.join("worlds"),
     )?);
@@ -324,7 +324,7 @@ pub async fn run_game() -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let storage = data.join("organism_instances");
+    let storage = data.join("worlds");
     std::fs::create_dir_all(&storage)?;
     let ai = Arc::new(game::ai::AiRuntime::new(config.ai)?);
     ai.warm_up().await?;
@@ -374,8 +374,10 @@ pub async fn run_game() -> anyhow::Result<()> {
             }
         })
     });
+    let desktop = matches!(state.identity, crate::game_state::GameIdentity::Local { .. })
+        && std::env::var_os("LIFE_PAPER_DESKTOP_PIPE").as_deref() == Some(std::ffi::OsStr::new("1"));
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(game_shutdown(desktop))
         .await;
     task.abort();
     let _ = task.await;
@@ -386,4 +388,21 @@ pub async fn run_game() -> anyhow::Result<()> {
     ai.shutdown().await;
     result?;
     Ok(())
+}
+
+// Only desktop-launched local servers inherit this dedicated lifetime pipe.
+// A separate thread avoids blocking Tokio shutdown on a pending stdin read.
+async fn game_shutdown(desktop: bool) {
+    if !desktop {
+        return shutdown_signal().await;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    tokio::select! {
+        _ = shutdown_signal() => {},
+        _ = rx => tracing::info!("desktop closed the local server pipe"),
+    }
 }

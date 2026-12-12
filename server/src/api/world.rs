@@ -15,6 +15,9 @@ use uuid::Uuid;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/worlds", get(list_worlds).post(create_player_world))
+        .route("/worlds/{world_id}/replay/{tick}", get(replay_frame))
+        .route("/worlds/{world_id}/rename-local", post(rename_local_world))
+        .route("/worlds/{world_id}/delete-local", post(delete_local_world))
         .route("/worlds/{world_id}/ground", get(get_ground))
         .route("/worlds/{world_id}/tutorial", get(get_tutorial_state))
         .route("/worlds/{world_id}/matter", get(get_matter))
@@ -26,7 +29,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/worlds/tutorial", post(get_or_create_tutorial))
         .route("/worlds/tutorial/import", post(import_tutorial))
-        .route("/worlds/tutorial/{tutorial_id}", post(get_or_create_named_tutorial))
+        .route(
+            "/worlds/tutorial/{tutorial_id}",
+            post(get_or_create_named_tutorial),
+        )
         .route("/worlds/{world_id}/pause", post(pause_world))
         .route("/worlds/{world_id}/resume", post(resume_world))
 }
@@ -37,31 +43,78 @@ struct DataResponse<T> {
 }
 
 async fn import_tutorial(
-    State(state): State<AppState>, headers: HeaderMap,
+    State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut package): Json<crate::tutorial::TutorialPackage>,
 ) -> Result<Json<DataResponse<WorldSummary>>, ApiError> {
     let user_id = authenticate(&state, &headers).await?.user_id;
-    if !matches!(state.identity, crate::game_state::GameIdentity::Local { .. }) { return Err(ApiError::Forbidden); }
-    if package.version != 1 { return Err(ApiError::BadRequest("unsupported tutorial package version".into())); }
-    crate::tutorial::validate_definition(&package.definition).map_err(|message| ApiError::BadRequest(message.into()))?;
-    if !package.world.organisms.is_empty() { return Err(ApiError::BadRequest("tutorial package must not contain player instances".into())); }
+    if !matches!(
+        state.identity,
+        crate::game_state::GameIdentity::Local { .. }
+    ) {
+        return Err(ApiError::Forbidden);
+    }
+    if package.version != 1 {
+        return Err(ApiError::BadRequest(
+            "unsupported tutorial package version".into(),
+        ));
+    }
+    crate::tutorial::validate_definition(&package.definition)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
+    if !package.world.organisms.is_empty() {
+        return Err(ApiError::BadRequest(
+            "tutorial package must not contain player instances".into(),
+        ));
+    }
     let world = tokio::task::spawn_blocking(move || {
-        let level_id = package.definition["map"]["level_id"].as_str().ok_or(ApiError::Internal)?.to_owned();
-        let name = package.definition["title"].as_str().ok_or(ApiError::Internal)?.to_owned();
+        let level_id = package.definition["map"]["level_id"]
+            .as_str()
+            .ok_or(ApiError::Internal)?
+            .to_owned();
+        let name = package.definition["title"]
+            .as_str()
+            .ok_or(ApiError::Internal)?
+            .to_owned();
         let existing = state.worlds.list_for_user(user_id);
-        if existing.iter().any(|world| world.is_tutorial() && world.level_id == level_id) {
-            return state.worlds.import_tutorial_world(user_id, &level_id, &name, package.world).map_err(map_world_error);
+        if existing
+            .iter()
+            .any(|world| world.is_tutorial() && world.level_id == level_id)
+        {
+            return state
+                .worlds
+                .import_tutorial_world(user_id, &level_id, &name, package.world)
+                .map_err(map_world_error);
         }
-        for prerequisite in package.definition["prerequisites"].as_array().into_iter().flatten() {
-            if !existing.iter().any(|world| state.worlds.read_world(world.id, user_id).ok().is_some_and(|world|
-                world.tutorial.as_ref().is_some_and(|progress| progress.definition["id"] == *prerequisite && progress.completed))) {
+        for prerequisite in package.definition["prerequisites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if !existing.iter().any(|world| {
+                state
+                    .worlds
+                    .read_world(world.id, user_id)
+                    .ok()
+                    .is_some_and(|world| {
+                        world.tutorial.as_ref().is_some_and(|progress| {
+                            progress.definition["id"] == *prerequisite && progress.completed
+                        })
+                    })
+            }) {
                 return Err(ApiError::Conflict("请先通关前置教程".into()));
             }
         }
         package.world.tutorial = Some(crate::tutorial::TutorialRuntime::new(package.definition));
-        state.worlds.import_tutorial_world(user_id, &level_id, &name, package.world).map_err(map_world_error)
-    }).await.map_err(|_| ApiError::Internal)??;
-    Ok(Json(DataResponse { data: WorldSummary::from(world.as_ref()) }))
+        state
+            .worlds
+            .import_tutorial_world(user_id, &level_id, &name, package.world)
+            .map_err(map_world_error)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(Json(DataResponse {
+        data: WorldSummary::from(world.as_ref()),
+    }))
 }
 
 async fn get_tutorial_state(
@@ -71,10 +124,15 @@ async fn get_tutorial_state(
 ) -> Result<Json<DataResponse<serde_json::Value>>, ApiError> {
     let user_id = authenticate(&state, &headers).await?.user_id;
     let data = tokio::task::spawn_blocking(move || {
-        let world = state.worlds.read_world(world_id, user_id).map_err(map_world_error)?;
+        let world = state
+            .worlds
+            .read_world(world_id, user_id)
+            .map_err(map_world_error)?;
         let tutorial = world.tutorial.as_ref().ok_or(ApiError::NotFound)?;
         Ok::<_, ApiError>(tutorial.view())
-    }).await.map_err(|_| ApiError::Internal)??;
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
     Ok(Json(DataResponse { data }))
 }
 
@@ -84,6 +142,21 @@ struct CreateWorldRequest {
     name: Option<String>,
     #[serde(default)]
     ai_full_visibility: bool,
+    generation: Option<WorldGenerationRequest>,
+}
+
+#[derive(Deserialize)]
+struct WorldGenerationRequest {
+    seed: Option<String>,
+    world_type: CreateWorldType,
+    spawn_point: Option<crate::domain::MapPosition>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CreateWorldType {
+    Flat,
+    Normal,
 }
 
 #[derive(Deserialize)]
@@ -275,8 +348,7 @@ async fn create_organism(
     let worlds = state.worlds.clone();
     let program = record.program;
     let quota_roots = super::storage_quota::user_roots(&state, session.user_id).await?;
-    let target = state
-        .organism_instance_storage
+    let target = worlds.instance_dir(world_id, &state.organism_instance_storage)
         .join(organism.id.to_string());
     let result = tokio::task::spawn_blocking(move || {
         let _guard = storage_guard;
@@ -313,11 +385,14 @@ impl From<&WorldInstance> for WorldSummary {
         Self {
             id: world.id,
             kind: world.kind,
-            name: world.name.clone(),
+            name: world.name(),
             owner_user_id: world.owner_user_id,
             level_id: world.level_id.clone(),
             status: world.status(),
-            tutorial_completed: world.world().and_then(|runtime| runtime.tutorial.as_ref().map(|state| state.completed)).unwrap_or(false),
+            tutorial_completed: world
+                .world()
+                .and_then(|runtime| runtime.tutorial.as_ref().map(|state| state.completed))
+                .unwrap_or(false),
         }
     }
 }
@@ -365,15 +440,27 @@ async fn list_worlds(
 ) -> Result<Json<DataResponse<Vec<WorldSummary>>>, ApiError> {
     let session = authenticate(&state, &headers).await?;
     let worlds = tokio::task::spawn_blocking(move || {
-        state.worlds.list_for_user(session.user_id).iter().map(|world| {
-            let mut summary = WorldSummary::from(world.as_ref());
-            if world.is_tutorial() {
-                summary.tutorial_completed = state.worlds.read_world(world.id, session.user_id)
-                    .map_err(map_world_error)?.tutorial.as_ref().is_some_and(|state| state.completed);
-            }
-            Ok(summary)
-        }).collect::<Result<Vec<_>, ApiError>>()
-    }).await.map_err(|_| ApiError::Internal)??;
+        state
+            .worlds
+            .list_for_user(session.user_id)
+            .iter()
+            .map(|world| {
+                let mut summary = WorldSummary::from(world.as_ref());
+                if world.is_tutorial() {
+                    summary.tutorial_completed = state
+                        .worlds
+                        .read_world(world.id, session.user_id)
+                        .map_err(map_world_error)?
+                        .tutorial
+                        .as_ref()
+                        .is_some_and(|state| state.completed);
+                }
+                Ok(summary)
+            })
+            .collect::<Result<Vec<_>, ApiError>>()
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
 
     Ok(Json(DataResponse { data: worlds }))
 }
@@ -385,6 +472,64 @@ struct GroundResponse {
     default_terrain: crate::domain::TerrainId,
     terrain_layers: Vec<crate::domain::world::TerrainLayer>,
     terrains: Vec<crate::domain::TerrainDefinition>,
+}
+
+#[derive(Deserialize)]
+struct LocalName { name: String }
+
+async fn rename_local_world(
+    State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>,
+    Json(input): Json<LocalName>,
+) -> Result<StatusCode, ApiError> {
+    let user = authenticate(&state, &headers).await?.user_id;
+    if !matches!(&state.identity, crate::game_state::GameIdentity::Local { .. }) {
+        return Err(ApiError::Forbidden);
+    }
+    tokio::task::spawn_blocking(move || state.worlds.rename_local(id, user, &input.name))
+        .await.map_err(|_| ApiError::Internal)?.map_err(map_world_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_local_world(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user = authenticate(&state, &headers).await?.user_id;
+    if !matches!(&state.identity, crate::game_state::GameIdentity::Local { .. }) {
+        return Err(ApiError::Forbidden);
+    }
+    let guard = state.organism_model_storage_lock.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let world = state.worlds.get(id).ok_or(ApiError::NotFound)?;
+        if world.owner_user_id != user || world.is_tutorial() {
+            return Err(ApiError::Forbidden);
+        }
+        if !state.worlds.admin_delete(id).map_err(|_| ApiError::Internal)? {
+            return Err(ApiError::NotFound);
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }).await.map_err(|_| ApiError::Internal)?
+}
+
+#[derive(Deserialize)]
+struct ReplayQuery {
+    count: Option<u64>,
+}
+
+async fn replay_frame(
+    Query(query): Query<ReplayQuery>,
+    State(state): State<AppState>, headers: HeaderMap, Path((id,tick)): Path<(Uuid,u64)>,
+) -> Result<Json<DataResponse<serde_json::Value>>, ApiError> {
+    let user = authenticate(&state,&headers).await?.user_id;
+    let worlds = state.worlds.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        let world = worlds.get(id).ok_or(ApiError::NotFound)?;
+        if world.owner_user_id != user { return Err(ApiError::Forbidden); }
+        worlds.read_replay(id, user, tick, query.count).map_err(|_| ApiError::Internal)
+    }).await.map_err(|_| ApiError::Internal)??;
+    Ok(Json(DataResponse { data }))
 }
 
 async fn get_ground(
@@ -437,22 +582,46 @@ async fn get_or_create_named_tutorial(
     let user_id = authenticate(&state, &headers).await?.user_id;
     let tutorial = crate::tutorial::find(&tutorial_id).ok_or(ApiError::NotFound)?;
     let world = tokio::task::spawn_blocking(move || {
-        let level_id = tutorial["map"]["level_id"].as_str().ok_or(ApiError::Internal)?;
+        let level_id = tutorial["map"]["level_id"]
+            .as_str()
+            .ok_or(ApiError::Internal)?;
         let existing = state.worlds.list_for_user(user_id);
-        if !existing.iter().any(|world| world.is_tutorial() && world.level_id == level_id) {
+        if !existing
+            .iter()
+            .any(|world| world.is_tutorial() && world.level_id == level_id)
+        {
             for prerequisite in tutorial["prerequisites"].as_array().into_iter().flatten() {
                 let id = prerequisite.as_str().ok_or(ApiError::Internal)?;
-                let completed = existing.iter().filter(|world| world.is_tutorial()).any(|world| {
-                    state.worlds.read_world(world.id, user_id).ok().is_some_and(|world|
-                        world.tutorial.as_ref().is_some_and(|state| state.definition["id"] == id && state.completed))
-                });
-                if !completed { return Err(ApiError::Conflict("请先通关前置教程".into())); }
+                let completed = existing
+                    .iter()
+                    .filter(|world| world.is_tutorial())
+                    .any(|world| {
+                        state
+                            .worlds
+                            .read_world(world.id, user_id)
+                            .ok()
+                            .is_some_and(|world| {
+                                world.tutorial.as_ref().is_some_and(|state| {
+                                    state.definition["id"] == id && state.completed
+                                })
+                            })
+                    });
+                if !completed {
+                    return Err(ApiError::Conflict("请先通关前置教程".into()));
+                }
             }
         }
         let name = tutorial["title"].as_str().unwrap_or(level_id);
-        state.worlds.create_tutorial_world(user_id, &tutorial_id, level_id, name).map_err(map_world_error)
-    }).await.map_err(|_| ApiError::Internal)??;
-    Ok(Json(DataResponse { data: WorldSummary::from(world.as_ref()) }))
+        state
+            .worlds
+            .create_tutorial_world(user_id, &tutorial_id, level_id, name)
+            .map_err(map_world_error)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(Json(DataResponse {
+        data: WorldSummary::from(world.as_ref()),
+    }))
 }
 
 async fn create_player_world(
@@ -461,13 +630,41 @@ async fn create_player_world(
     Json(request): Json<CreateWorldRequest>,
 ) -> Result<Json<DataResponse<WorldSummary>>, ApiError> {
     let session = authenticate(&state, &headers).await?;
+    let settings = request
+        .generation
+        .map(|generation| {
+            let seed = match generation
+                .seed
+                .as_deref()
+                .map(str::trim)
+                .filter(|seed| !seed.is_empty())
+            {
+                Some(seed) => seed
+                    .parse::<u64>()
+                    .map_err(|_| ApiError::BadRequest("种子须为无符号 64 位整数".into()))?,
+                None => Uuid::new_v4().as_u128() as u64,
+            };
+            if generation.spawn_point.is_some_and(|p| {
+                p.x.unsigned_abs() > i32::MAX as u32 - 4096
+                    || p.y.unsigned_abs() > i32::MAX as u32 - 4096
+            }) {
+                return Err(ApiError::BadRequest("出生点坐标超出地图支持范围".into()));
+            }
+            Ok((
+                seed,
+                matches!(generation.world_type, CreateWorldType::Flat),
+                generation.spawn_point,
+            ))
+        })
+        .transpose()?;
     let world = state
         .worlds
-        .create_player_world_with_ai_visibility(
+        .create_configured_player_world(
             session.user_id,
             request.level_id,
             request.name.unwrap_or_default(),
             request.ai_full_visibility,
+            settings,
         )
         .map_err(map_world_error)?;
 
@@ -478,6 +675,9 @@ async fn create_player_world(
 
 pub(super) fn map_world_error(error: WorldDirectoryError) -> ApiError {
     match error {
+        WorldDirectoryError::BlockedSpawnPoint => {
+            ApiError::BadRequest("固定出生点放不下该生物，请检查坐标或模型大小。".into())
+        }
         WorldDirectoryError::WorldNotFound => ApiError::NotFound,
         WorldDirectoryError::Forbidden => ApiError::Forbidden,
         WorldDirectoryError::InvalidLevelId => ApiError::BadRequest("关卡 ID 不能为空".to_string()),

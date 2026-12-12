@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { Box, Hand, Link2, Move, MousePointer2, RotateCcw, Trash2, Unlink, ZoomIn, ZoomOut } from 'lucide-vue-next'
 import { useI18n } from '../i18n'
-import { capsulePoint as sharedCapsulePoint, externalPath as sharedExternalPath, interiorPosition, renderPart } from '../rendering/organism'
+import { capsulePoint as sharedCapsulePoint, externalPath as sharedExternalPath, interiorPosition, surfaceWidth, surfaceMarks, atlasInk, grooveOffset, renderPart } from '../rendering/organism'
 
 const props = defineProps({ components: { type: Array, default: () => [] } })
 const { t } = useI18n()
@@ -44,7 +44,7 @@ function categoryOf(node) { return definitionOf(node)?.category }
 function modelOf(node) { return definitionOf(node)?.model }
 function assemblyOf(node) { return modelOf(node)?.assembly }
 function appearanceOf(node) { return modelOf(node)?.appearance }
-function surfaceOffset(node) { return (appearanceOf(node)?.protrusion_px || 0) * DISPLAY_SCALE }
+function surfaceOffset(node) { return grooveOffset(modelOf(node),node.componentId) * DISPLAY_SCALE }
 function renderNode(node) {
   const size = componentSize(node)
   return { ...node, displayScale: DISPLAY_SCALE, category: categoryOf(node), model: modelOf(node), size: { width_px: size.width * DISPLAY_SCALE, length_px: size.length * DISPLAY_SCALE } }
@@ -52,7 +52,9 @@ function renderNode(node) {
 function solidVisual(node) {
   const size = componentSize(node)
   const part = renderPart({ ...renderNode(node), size: { width_px: size.width, length_px: size.length }, x: 0, y: 0, rotationMdeg: 0 })
-  return { d: part.d, fill: part.fill, stroke: part.stroke, 'stroke-width': part.strokeWidth }
+  const paths = [{ d: part.d, fill: part.fill, 'fill-opacity': part.fillOpacity, stroke: part.stroke, 'stroke-width': part.strokeWidth }]
+  for (const detail of part.details) paths.push({ d: detail.d, fill: detail.fill, 'fill-opacity': detail.opacity, stroke: 'none' })
+  return paths
 }
 function solidViewBox(node) {
   const size = componentSize(node)
@@ -95,8 +97,8 @@ function nodeStyle(node) {
     '--part-width': `${size.width}px`, '--part-height': `${size.height}px`,
     '--part-rotation': `${node.rotationMdeg / 1000}deg`,
     '--part-fill': appearanceOf(node)?.fill,
-    '--part-stroke': appearanceOf(node)?.stroke,
-    '--part-stroke-width': `${(appearanceOf(node)?.stroke_width_px ?? 1) * DISPLAY_SCALE}px`,
+    '--part-stroke': atlasInk(appearanceOf(node)?.stroke),
+    '--part-stroke-width': `${surfaceWidth(modelOf(node),node.componentId) * DISPLAY_SCALE}px`,
     '--part-radius': modelOf(node)?.geometry === 'rectangle' ? '4px' : '999px',
   }
 }
@@ -289,6 +291,10 @@ function applySurfaceAnchor(node, body) {
   node.y = point.y
   node.rotationMdeg = Math.round(point.angle * 1000)
 }
+function portMarks(node) {
+  const body = bodyFor(node)
+  return surfaceMarks(renderNode(node), body ? renderNode(body) : null)
+}
 function externalPath(node, offset = 0) {
   const body = bodyFor(node)
   return sharedExternalPath(renderNode(node), body ? renderNode(body) : null, offset)
@@ -472,7 +478,7 @@ defineExpose({ buildPayload, addComponent, reset })
           </svg>
           <button v-for="node in solidNodes" :key="node.id" class="assembly-node component-state" :class="[categoryOf(node), nodeState(node)]" :style="nodeStyle(node)" :data-node-id="node.id" :aria-label="shortName(node)" @pointerenter="hoveredId = node.id" @pointerleave="hoveredId = ''" @pointerdown.stop="pointerDown($event, node)">
             <span class="anatomy-visual">
-              <span class="anatomy-shape"><svg class="organism-solid" :viewBox="solidViewBox(node)"><path v-bind="solidVisual(node)" /></svg></span>
+              <span class="anatomy-shape"><svg class="organism-solid" :viewBox="solidViewBox(node)"><path v-for="(path,i) in solidVisual(node)" :key="i" v-bind="path" /></svg></span>
             </span>
           </button>
           <svg class="surface-layer">
@@ -480,6 +486,7 @@ defineExpose({ buildPayload, addComponent, reset })
               <path class="surface-hit" :d="externalPath(node, surfaceOffset(node))" />
               <path class="surface-frame" :d="externalPath(node, surfaceOffset(node) + 5)" />
               <path class="surface-solid" :d="externalPath(node, surfaceOffset(node))" />
+              <path v-for="(mark,i) in portMarks(node)" :key="i" :d="mark.d" :style="{fill:mark.fill}" stroke="none" pointer-events="visiblePainted" />
             </g>
           </svg>
           <svg class="component-ranges" aria-hidden="true">

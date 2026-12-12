@@ -25,6 +25,12 @@ defineEmits(['navigate', 'toggle', 'logout'])
 .app-shell .topbar { flex-shrink:0; }
 .main-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
 .main-scroll > .builder-page { height:100%; min-height:0; }
+.app-shell > .sidebar { transition: none; }
+@media(min-width:701px) {
+  .app-shell.compact .brand { padding:0; justify-content:center; }
+  .app-shell.compact .brand-mark { display:none; }
+  .app-shell.compact .menu-toggle { margin:0; width:36px; height:36px; }
+}
 @media(max-width:700px) {
   html body { min-width:0; }
   .app-shell > .sidebar { width:64px; padding:18px 8px; }

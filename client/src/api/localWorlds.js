@@ -1,12 +1,26 @@
-function invoke(command, args) {
+async function invoke(command, args) {
   const bridge = window.__TAURI_INTERNALS__
   if (!bridge?.invoke) throw new Error('请在桌面客户端中打开本地存档')
-  return bridge.invoke(command, args)
+  try {
+    return await bridge.invoke(command, args)
+  } catch (cause) {
+    throw cause instanceof Error ? cause : new Error(String(cause))
+  }
 }
 
 export const localWorlds = {
   list: mode => invoke('local_world_list', { mode }),
   catalog: (source, entries) => invoke('local_tutorial_catalog', { source, entries: entries ?? null }),
+  async editSave(id, name) {
+    const connection = await localWorlds.connect('singleplayer')
+    const action = name === null ? 'delete-local' : 'rename-local'
+    const response = await fetch(connection.api_url + '/worlds/' + encodeURIComponent(id) + '/' + action, {
+      method: 'POST', redirect: 'error', headers: { Authorization: 'Bearer ' + connection.token, 'Content-Type': 'application/json' },
+      body: name === null ? undefined : JSON.stringify({ name }),
+    })
+    if (response.status === 404) throw new Error('未找到该存档或接口，请完全退出客户端后重新启动并刷新列表')
+    if (response.status !== 204) throw new Error((await response.json().catch(() => null))?.error?.message || '操作失败，状态码：' + response.status)
+  },
   async connect(mode, signal) {
     signal?.throwIfAborted()
     const connection = await invoke('local_world_start', { mode })
@@ -25,6 +39,7 @@ export const localWorlds = {
       } catch (error) {
         if (signal?.aborted) throw error
         if (error.message === '本地游戏引擎身份不匹配') throw error
+        await invoke('local_world_check', { mode })
         await new Promise(resolve => setTimeout(resolve, 100))
       }
     }

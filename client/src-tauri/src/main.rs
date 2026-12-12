@@ -9,6 +9,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             local_worlds::local_world_list,
             local_worlds::local_tutorial_catalog,
+            local_worlds::local_world_check,
             local_worlds::local_world_start
         ])
         .build(tauri::generate_context!())

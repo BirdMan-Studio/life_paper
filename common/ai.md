@@ -103,7 +103,7 @@ def main(game):
 | `get_tiles(points)` | 一次查询 1～256 个 `(x, y)` 坐标，返回保持输入顺序和重复项的 tuple |
 | `get_organisms(offset=0, limit=100)` | 分页读取可见生物概要，返回 tuple |
 
-`get_tile` 坐标必须为有符号 32 位整数，结果含 `x`、`y`、`terrain`（地形注册 ID）、`height`、`moisture`、`nutrients`、`temperature`。四种地层属性均为 0～100。
+`get_tile` 坐标必须为有符号 32 位整数，结果含 `x`、`y`、`terrain`（地形注册 ID）、`height`、`moisture`、`nutrients`、`temperature`。四种地层属性均为 0～100。`nutrient_tier` 为 `poor` / `medium` / `rich`，`temperature_tier` 为 `cold` / `warm` / `hot`；分界为 20 和 80（均计入较低档）。查询权限不变。
 
 自身所在地格随调用快照预取，重复地格查询在本次调用内缓存。`get_tiles` 对尚未缓存的坐标去重后一次发送给 Rust；查询额度按实际请求的新地格数量计算，缓存命中不消耗额度。批量请求中有不可见地格时，整批失败。缓存每次调用重建，不会沿用上次世界状态。
 

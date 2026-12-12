@@ -53,16 +53,104 @@ export function solidPath(node) {
   return `M ${-x + r} ${-y} H ${x - r} A ${r} ${r} 0 0 1 ${x} ${-y + r} V ${y - r} A ${r} ${r} 0 0 1 ${x - r} ${y} H ${-x + r} A ${r} ${r} 0 0 1 ${-x} ${y - r} V ${-y + r} A ${r} ${r} 0 0 1 ${-x + r} ${-y} Z`
 }
 
+export function atlasInk(color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color || "")) return color
+  const rgb = [1,3,5].map(i => parseInt(color.slice(i,i+2),16))
+  const light = rgb[0]*0.213 + rgb[1]*0.715 + rgb[2]*0.072
+  // Retain the species hue, softened with the same sage/paper bias as terrain.
+  return "#" + rgb.map((c,i) => Math.round(c*0.65 + light*0.19 + [161,172,143][i]*0.16).toString(16).padStart(2,"0")).join("")
+}
+
+export function grooveOffset(model, id) {
+  const art = model.appearance || {}
+  return -(surfaceWidth(model,id) / 2 + (art.protrusion_px || 0))
+}
+
+// Hand-drawn plates in a 20 × 20 local coordinate system. Closed paths work
+// identically in SVG previews and the triangulated world renderer.
+function disc(x,y,r) {
+  const k = r * 0.552285
+  return `M ${x+r} ${y} C ${x+r} ${y+k} ${x+k} ${y+r} ${x} ${y+r} C ${x-k} ${y+r} ${x-r} ${y+k} ${x-r} ${y} C ${x-r} ${y-k} ${x-k} ${y-r} ${x} ${y-r} C ${x+k} ${y-r} ${x+r} ${y-k} ${x+r} ${y} Z`
+}
+const plates = {
+  // One silhouette and one functional mark per organ, legible at game scale.
+  reaction_structure_1: {
+    shell: 'M -5 -8 L 5 -8 L 9 0 L 5 8 L -5 8 L -9 0 Z',
+    colors: ['#735b47','#ae9070'],
+    layers: [['#efd39d','M 2 -6 L -4 1 L -1 1 L -2 6 L 4 -1 L 1 -1 Z']],
+  },
+  sensor_group_1: {
+    shell: disc(0, 0, 8),
+    colors: ['#506578','#90a8b5'],
+    layers: [['#bbd1cf',[disc(0,-3,1.6), disc(-2.8,2,1.6), disc(2.8,2,1.6)].join(' ')]],
+  },
+  gas_chamber_1: {
+    shell: 'M -8 -1 C -8 -10 8 -10 8 -1 Q 8 5 2 6 L 2 8 L -2 8 L -2 6 Q -8 5 -8 -1 Z',
+    colors: ['#537873','#92b3a4'],
+    layers: [['#c4d6bd','M -5 0 Q -6 -5 0 -5 Q -3 -4 -4 0 Z']],
+  },
+}
+function scaledPath(d, size) {
+  let axis = 0
+  return d.replace(/-?\d+(?:\.\d+)?/g, n => Number(n) * (axis++ % 2 ? size.width_px : size.length_px) / 20)
+}
+export function surfaceWidth(model, id) {
+  const width = model.appearance?.stroke_width_px ?? 1
+  return ["jet_organ_1","absorption_organ_1"].includes(id) ? Math.max(width, 4.5) : width
+}
+
+export function surfaceMarks(node, body) {
+  const id = node.componentId
+  if (node.model.assembly !== "surface" || !["photosensor_organ_1","jet_organ_1","absorption_organ_1"].includes(id)) return []
+  const scale = node.displayScale || 1
+  const width = surfaceWidth(node.model,id)*scale
+  const half = node.size.length_px/2
+  const anchor = node.anchorPpm ?? 0
+  const center = body && capsulePoint(body,anchor)
+  const perimeter = body && (2*(body.size.length_px-body.size.width_px)+Math.PI*body.size.width_px)
+  // u follows the membrane; v is positive towards the environment.
+  function point(u,v) {
+    if (!body) return [node.x+u,node.y-v].join(" ")
+    const p = capsulePoint(body,anchor+u/perimeter*1e6)
+    const angle = p.angle*Math.PI/180
+    const depth = grooveOffset(node.model,id)*scale+v
+    return [node.x+p.x-center.x+depth*Math.cos(angle),node.y+p.y-center.y+depth*Math.sin(angle)].join(" ")
+  }
+  if (id === "photosensor_organ_1") {
+    // Both arcs meet at the two inside corners of the mounting strip.
+    const arc = sag => Array.from({length:25},(_,i) => {
+      const t = i/12-1
+      return point(t*half,-width/2+sag*width*(1-t*t))
+    })
+    return [{ fill:"#97bdaf", opacity:1, d:"M "+[...arc(.90),...arc(.36).reverse().slice(1,-1)].join(" L ")+" Z" }]
+  }
+  const sign = id === "jet_organ_1" ? 1 : -1
+  const arrow = [[0,.39],[.46,-.03],[.16,-.03],[.16,-.38],[-.16,-.38],[-.16,-.03],[-.46,-.03]]
+  return [{fill:"#d3dfbe",opacity:1,d:"M "+arrow.map(([u,v]) => point(u*Math.min(width,half),sign*v*width)).join(" L ")+" Z"}]
+}
 export function renderPart(node, body) {
   const appearance = node.model.appearance || {}
   const external = node.category === 'external_organ'
+  const plate = node.category === "internal_organ" && plates[node.componentId]
+  const bodyStroke = node.category === "body" && appearance.stroke !== "none" && appearance.stroke
+    ? Math.min((appearance.stroke_width_px ?? 1) * 1.3, node.size.width_px / 2) : 0
+  // SVG strokes straddle their path: inset the centreline by half a stroke.
+  const solid = bodyStroke ? { ...node, size: {
+    width_px: node.size.width_px - bodyStroke, length_px: node.size.length_px - bodyStroke
+  }} : node
   return {
+    details: plate ? plate.layers.map(([fill,d]) => ({ fill, d: scaledPath(d,node.size), opacity: 0.9 })) : external ? surfaceMarks(node,body) : [],
+    interior: body && node.category === 'internal_organ' ? { host:body.id, x:node.x, y:node.y } : null,
+    hostClip: body ? { x: body.x, y: body.y, size: body.size, angle: (body.rotationMdeg || 0) * Math.PI / 180000 } : null,
     id: node.id,
-    d: external ? externalPath(node, body, appearance.protrusion_px || 0) : solidPath(node),
+    d: external ? externalPath(node, body, grooveOffset(node.model,node.componentId)) : plate ? scaledPath(plate.shell,node.size) : solidPath(solid),
     transform: external ? '' : `translate(${node.x} ${node.y}) rotate(${(node.rotationMdeg || 0) / 1000})`,
-    fill: external ? 'none' : appearance.fill || 'none',
-    stroke: appearance.stroke || 'none',
-    strokeWidth: appearance.stroke_width_px ?? 1,
+    fill: external ? 'none' : plate?.colors?.[0] || atlasInk(appearance.fill) || 'none',
+    stroke: node.category === 'body' && /^#[0-9a-f]{6}$/i.test(appearance.stroke)
+      ? atlasInk(appearance.stroke).replace(/[0-9a-f]{2}/gi, c => Math.round(parseInt(c,16)*0.77).toString(16).padStart(2,'0'))
+      : plate?.colors?.[1] || atlasInk(appearance.stroke) || 'none',
+    fillOpacity: node.category === 'body' ? 0.48 : 0.72,
+    strokeWidth: bodyStroke || surfaceWidth(node.model,node.componentId),
     order: node.category === 'body' ? 0 : !external ? 1 : node.model.assembly === 'wrap' ? 2 : 3,
   }
 }
@@ -73,7 +161,7 @@ export function organismRenderParts(composition, definitions) {
     const definition = definitions.get(component.component || component.component_id)
     if (!definition?.model) return []
     const placement = component.placement || {}
-    return [{ id: component.id, category: definition.category, model: definition.model,
+    return [{ id: component.id, componentId: definition.id || component.component || component.component_id, category: definition.category, model: definition.model,
       size: placement.size || definition.model.size, x: placement.position?.x ?? 0, y: placement.position?.y ?? 0,
       rotationMdeg: placement.rotation_mdeg || 0, hostBody: placement.host_body,
       anchorPpm: placement.surface_anchor?.perimeter_ppm, hasPosition: !!placement.position }]

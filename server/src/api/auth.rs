@@ -232,7 +232,7 @@ fn collect_instance_folders(
             snapshot
                 .organisms
                 .keys()
-                .map(|id| storage.join(id.to_string())),
+                .map(|id| worlds.instance_dir(world.id, storage).join(id.to_string())),
         );
     }
     Ok(folders.into_iter().collect())
@@ -493,7 +493,7 @@ mod tests {
                 &registry,
             )
             .unwrap();
-            let folder = storage.join(organism.id.to_string());
+            let folder = worlds.instance_dir(world.id, &storage).join(organism.id.to_string());
             std::fs::create_dir_all(folder.join("lib")).unwrap();
             std::fs::write(folder.join("main.py"), "def main(game): pass\n").unwrap();
             std::fs::write(folder.join("lib/helper.py"), "value = 1\n").unwrap();

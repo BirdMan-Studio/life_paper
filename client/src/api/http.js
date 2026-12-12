@@ -137,13 +137,13 @@ export const worldApi = {
   },
   ground: (id) => apiRequest(`/worlds/${id}/ground`), create: (payload, serverId) => createWorld('/worlds', serverId, payload), pause: (id) => apiRequest(`/worlds/${id}/pause`, { method: 'POST' }), resume: (id) => apiRequest(`/worlds/${id}/resume`, { method: 'POST' }),
 }
-export async function createLocalWorld(mode, name, tutorialPackage, signal) {
+export async function createLocalWorld(mode, name, tutorialPackage, signal, generation) {
   const connection = await localWorlds.connect(mode, signal)
   const path = mode === 'tutorial' ? '/worlds/tutorial/import' : '/worlds'
   const response = await fetch(`${connection.api_url}${path}`, {
     method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
     headers: { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(mode === 'tutorial' ? tutorialPackage : { name, level_id: 'basic' }),
+    body: JSON.stringify(mode === 'tutorial' ? tutorialPackage : { name, level_id: 'basic', generation }),
   })
   const result = await response.json()
   if (!response.ok) throw new ApiError(result?.error?.message || '本地世界创建失败', response.status)
@@ -151,6 +151,35 @@ export async function createLocalWorld(mode, name, tutorialPackage, signal) {
 }
 export const gameDirectoryApi = { servers: () => apiRequest('/game-servers'), worldConnection: id => apiRequest(`/game-worlds/${id}/connection`) }
 export const playerApi = { data: () => apiRequest('/player/data') }
+
+export async function downloadLocalModel(model) {
+  const signal = worldConnection?.controller.signal
+  const base = `/organism-models/${model.id}`
+  const directories = []
+  const files = Object.create(null)
+  const pending = ['']
+  while (pending.length) {
+    const path = pending.pop()
+    const result = await apiRequest(`${base}/folder?${new URLSearchParams({ path })}`, { signal })
+    for (const entry of result.data || []) {
+      if (entry.kind === 'folder') {
+        directories.push(entry.path)
+        pending.push(entry.path)
+      } else if (entry.kind === 'file') {
+        const response = await apiRequestRaw(`${base}/files?${new URLSearchParams({ path: entry.path })}`, { signal })
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        let binary = ''
+        for (let offset = 0; offset < bytes.length; offset += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192))
+        }
+        files[entry.path] = btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+      }
+    }
+  }
+  signal?.throwIfAborted()
+  return { id: model.id, name: model.name, composition: model.composition, files, directories }
+}
+
 export const organismApi = {
   list: (worldId) => apiRequest(`/worlds/${worldId}/organisms`),
   create: async (worldId, modelId, initialContents = {}, localModel) => {

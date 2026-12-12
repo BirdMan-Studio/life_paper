@@ -259,10 +259,16 @@ pub async fn announce(
             .map(|w| WorldAnnouncement {
                 id: w.id,
                 owner_user_id: w.owner_user_id,
-                name: w.name.clone(),
+                name: w.name(),
                 level_id: w.level_id.clone(),
-                tutorial_completed: w.is_tutorial() && worlds.read_world(w.id, w.owner_user_id).ok()
-                    .and_then(|world| world.tutorial.as_ref().map(|tutorial| tutorial.completed)).unwrap_or(false),
+                tutorial_completed: w.is_tutorial()
+                    && worlds
+                        .read_world(w.id, w.owner_user_id)
+                        .ok()
+                        .and_then(|world| {
+                            world.tutorial.as_ref().map(|tutorial| tutorial.completed)
+                        })
+                        .unwrap_or(false),
             })
             .collect(),
     };

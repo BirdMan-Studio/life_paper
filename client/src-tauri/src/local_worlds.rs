@@ -13,16 +13,64 @@ pub struct LocalGames(Mutex<HashMap<String, LocalGame>>);
 impl LocalGames {
     pub fn stop(&self) {
         if let Ok(mut games) = self.0.lock() {
+            // Notify both engines before waiting for either one.
+            for game in games.values_mut() {
+                drop(game.child.stdin.take());
+            }
             games.clear();
         }
     }
 }
+#[cfg(windows)]
+fn engine_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() { return Err(std::io::Error::last_os_error()); }
+        let job = OwnedHandle::from_raw_handle(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(handle, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) == 0
+            || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+const WORLD_BUSY: &str = "该世界被其它客户端或服务端占用";
+
+fn lock_file(path: &std::path::Path) -> Result<fs::File, String> {
+    let file = fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(path).map_err(|e| e.to_string())?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(WORLD_BUSY.into()),
+        Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
+    }
+}
+
 struct LocalGame {
+    // Serialize desktop launches before either process overwrites game-server.toml.
+    _launcher: fs::File,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
     child: Child,
     connection: Value,
 }
 impl Drop for LocalGame {
     fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                _ => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -49,10 +97,11 @@ fn read_saves(path: PathBuf, mode: &str) -> Result<Value, String> {
     let mut worlds = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path.extension().and_then(|v| v.to_str()) != Some("json") {
-            continue;
-        }
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let Ok(folder_id) = uuid::Uuid::parse_str(&entry.file_name().to_string_lossy()) else { continue };
+        if entry.file_name() != std::ffi::OsString::from(folder_id.to_string()) { continue; }
+        let path = entry.path().join("world.json");
+        if !path.try_exists().map_err(|e|e.to_string())? { continue; }
         let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if !metadata.is_file() || metadata.len() > 128 * 1024 * 1024 {
             return Err("invalid or oversized local world save".into());
@@ -63,6 +112,7 @@ fn read_saves(path: PathBuf, mode: &str) -> Result<Value, String> {
             .as_str()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .ok_or("invalid local world id")?;
+        if id != folder_id.to_string() { return Err("world folder ID mismatch".into()); }
         let tutorial = &value["world"]["tutorial"];
         worlds.push(json!({"id":id,"name":value["name"],"kind":value["kind"],"level_id":value["level_id"],"status":value["status"],"local_mode":mode,"tutorial_id":tutorial["definition"]["id"],"tutorial_completed":tutorial["completed"].as_bool().unwrap_or(false),"tutorial_definition":tutorial["definition"]}));
     }
@@ -134,6 +184,10 @@ pub fn local_world_start(
         }
     }
     games.remove(&mode);
+    let launcher = lock_file(&path.join(".launcher.lock"))?;
+    // Fast feedback when an independently started server already owns the data.
+    // The engine itself takes the authoritative lock before loading any save.
+    drop(lock_file(&path.join("data/worlds/.server.lock"))?);
     let executable = executable(&app)?;
     let socket = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
@@ -166,7 +220,8 @@ pub fn local_world_start(
     command
         .current_dir(&path)
         .env("LIFE_PAPER_GAME_CONFIG", &config_path)
-        .stdin(Stdio::null())
+        .env("LIFE_PAPER_DESKTOP_PIPE", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -175,15 +230,43 @@ pub fn local_world_start(
         command.creation_flags(0x08000000);
     }
     let child = command.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let job = match engine_job(&child) { Ok(job) => job, Err(err) => {
+        let mut child_ref = child;
+        let _ = child_ref.kill();
+        let _ = child_ref.wait();
+        return Err(err.to_string());
+    }};
     let connection = json!({"api_url":format!("http://127.0.0.1:{port}/api/v1"),"token":token,"server_id":format!("local-{mode}")});
     games.insert(
         mode,
         LocalGame {
+            _launcher: launcher,
+            #[cfg(windows)]
+            _job: job,
             child,
             connection: connection.clone(),
         },
     );
     Ok(connection)
+}
+
+// Detect a competing server winning the race between the probe and spawn.
+#[tauri::command]
+pub fn local_world_check(
+    app: tauri::AppHandle,
+    games: tauri::State<'_, LocalGames>,
+    mode: String,
+) -> Result<(), String> {
+    let mut games = games.0.lock().map_err(|e| e.to_string())?;
+    let game = games.get_mut(&mode).ok_or("本地游戏引擎未启动")?;
+    if game.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        games.remove(&mode);
+        let path = directory(&app, &mode)?;
+        drop(lock_file(&path.join("data/worlds/.server.lock"))?);
+        return Err("本地游戏引擎启动失败".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,7 +278,11 @@ mod tests {
         for mode in ["singleplayer", "tutorial"] {
             let path = root.join(mode);
             fs::create_dir_all(&path).unwrap();
-            fs::write(path.join("save.json"), serde_json::to_vec(&json!({"id":uuid::Uuid::new_v4().to_string(),"name":mode,"world":{"secret":"not-in-catalog"},"status":"paused"})).unwrap()).unwrap();
+            let id = uuid::Uuid::new_v4();
+            let folder = path.join(id.to_string());
+            fs::create_dir(&folder).unwrap();
+            fs::write(path.join("legacy.json"), "ignored").unwrap();
+            fs::write(folder.join("world.json"), serde_json::to_vec(&json!({"id":id,"name":mode,"world":{"secret":"not-in-catalog"},"status":"paused"})).unwrap()).unwrap();
             fs::write(path.join("unfinished.tmp"), "invalid").unwrap();
             let result = read_saves(path, mode).unwrap();
             assert_eq!(result["data"].as_array().unwrap().len(), 1);
@@ -216,7 +303,10 @@ mod tests {
         assert_eq!(cache_catalog(cache.clone(), "center-b".into(), None).unwrap()["data"], json!([]));
         assert_eq!(cache_catalog(cache.clone(), "center-a".into(), Some(json!([]))).unwrap()["data"], json!([]));
         assert!(cache_catalog(cache, "center-a".into(), Some(json!({}))).is_err());
-        fs::write(root.join("saves/world.json"), serde_json::to_vec(&json!({"id":uuid::Uuid::new_v4(),"world":{"tutorial":{"definition":{"id":"downloaded","title":"Downloaded"},"completed":true}}})).unwrap()).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let folder = root.join("saves").join(id.to_string());
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("world.json"), serde_json::to_vec(&json!({"id":id,"world":{"tutorial":{"definition":{"id":"downloaded","title":"Downloaded"},"completed":true}}})).unwrap()).unwrap();
         let saved = read_saves(root.join("saves"), "tutorial").unwrap();
         assert_eq!(saved["data"][0]["tutorial_id"], "downloaded");
         assert_eq!(saved["data"][0]["tutorial_completed"], true);
@@ -227,9 +317,11 @@ mod tests {
     fn invalid_saves_report_an_error_instead_of_becoming_empty_worlds() {
         let root = std::env::temp_dir().join(format!("life-local-bad-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("bad.json"), "{}").unwrap();
+        let folder = root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("world.json"), "{}").unwrap();
         assert!(read_saves(root.clone(), "singleplayer").is_err());
-        fs::write(root.join("bad.json"), "{").unwrap();
+        fs::write(folder.join("world.json"), "{").unwrap();
         assert!(read_saves(root.clone(), "singleplayer").is_err());
         fs::remove_dir_all(root).unwrap();
     }

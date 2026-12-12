@@ -160,6 +160,14 @@ fn publish(organism: &mut OrganismInstance, p: &Isometry<f64>, velocity: Vector<
     });
 }
 
+pub(crate) fn can_place(
+    organism: &OrganismInstance,
+    world: &World,
+    terrains: &TerrainRegistry,
+) -> bool {
+    geometry(organism).is_some_and(|g| legal(world, terrains, &g.shape, &pose(organism)))
+}
+
 /// Find a nearby legal origin without changing valid old save positions.
 pub fn place(organism: &mut OrganismInstance, world: &World, terrains: &TerrainRegistry) -> bool {
     let Some(g) = geometry(organism) else {
@@ -1219,7 +1227,6 @@ mod tests {
     #[test]
     fn empty_energy_coasts_and_swamp_slows_more() {
         let (grass, terrains) = flat("grassland");
-        let (swamp, _) = flat("swamp");
         let mut a = creature(0);
         for state in a.component_states.values_mut() {
             state.energy_mj = 0;
@@ -1229,13 +1236,28 @@ mod tests {
             angular_velocity: 1.0,
             ..Default::default()
         });
-        let mut b = a.clone();
-        advance(&mut a, &grass, &terrains);
-        advance(&mut b, &swamp, &terrains);
-        let (a, b) = (a.motion.unwrap(), b.motion.unwrap());
-        assert!(a.x > b.x && b.x > 0.0);
-        assert!(a.velocity_x > b.velocity_x && a.velocity_x < 30.0);
-        assert!(a.angular_velocity > b.angular_velocity && a.angular_velocity < 1.0);
+        let motion_on = |world: &World| {
+            let mut organism = a.clone();
+            advance(&mut organism, world, &terrains);
+            organism.motion.unwrap()
+        };
+        let grass = motion_on(&grass);
+        let pond = motion_on(&flat("pond").0);
+        let swamp = motion_on(&flat("swamp").0);
+        assert!(grass.x > pond.x && pond.x > swamp.x && swamp.x > 0.0);
+        assert!(
+            grass.velocity_x < 30.0
+                && grass.velocity_x > pond.velocity_x
+                && pond.velocity_x > swamp.velocity_x
+        );
+        assert!(
+            grass.angular_velocity < 1.0
+                && grass.angular_velocity > pond.angular_velocity
+                && pond.angular_velocity > swamp.angular_velocity
+        );
+        for name in ["valley", "wetland"] {
+            assert_eq!(motion_on(&flat(name).0).velocity_x, grass.velocity_x);
+        }
     }
 
     #[test]

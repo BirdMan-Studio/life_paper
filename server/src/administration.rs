@@ -565,7 +565,8 @@ async fn delete_record(
                 .list_for_user(user_id)
                 .await
                 .map_err(db_error)?;
-            let instance_folders = crate::api::auth::account_instance_folders(&state, user_id).await?;
+            let instance_folders =
+                crate::api::auth::account_instance_folders(&state, user_id).await?;
             if !state.users.delete(user_id).await.map_err(db_error)? {
                 return Err(ApiError::NotFound);
             }
@@ -784,7 +785,7 @@ async fn game_logs(State(state): State<GameAdmin>, Query(query): Query<LogQuery>
     data(state.logs.query(&query))
 }
 async fn game_worlds(State(state): State<GameAdmin>) -> Json<Value> {
-    data(json!(state.game.worlds.list_all().iter().map(|w| json!({"id":w.id,"name":w.name,"owner_user_id":w.owner_user_id.to_string(),"level_id":w.level_id,"status":w.status()})).collect::<Vec<_>>()))
+    data(json!(state.game.worlds.list_all().iter().map(|w| json!({"id":w.id,"name":w.name(),"owner_user_id":w.owner_user_id.to_string(),"level_id":w.level_id,"status":w.status()})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
 struct WorldInput {
@@ -854,26 +855,8 @@ async fn game_delete_world(
         .lock_owned()
         .await;
     tokio::task::spawn_blocking(move || {
-        let world = state.game.worlds.get(id).ok_or(ApiError::NotFound)?;
-        let snapshot = state
-            .game
-            .worlds
-            .read_world(id, world.owner_user_id)
-            .map_err(|_| ApiError::Internal)?;
         if !state.game.worlds.admin_delete(id).map_err(io_error)? {
             return Err(ApiError::NotFound);
-        }
-        for organism in snapshot.organisms.values() {
-            if let Err(error) = std::fs::remove_dir_all(
-                state
-                    .game
-                    .organism_instance_storage
-                    .join(organism.id.to_string()),
-            ) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%error, "deleted world instance cleanup failed");
-                }
-            }
         }
         Ok::<_, ApiError>(())
     })

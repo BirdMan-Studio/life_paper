@@ -15,6 +15,6 @@ pub use generator::{
 };
 pub use matter::{MatterHistory, MatterSource, MatterSync, WorldMatter};
 pub use structure::{
-    GroundGenerationConfig, GroundProperties, GroundTerrainProfile, MapPosition, TerrainArea,
-    TerrainLayer, World,
+    GroundGenerationConfig, GroundProperties, GroundTerrainProfile, MapPosition,
+    NoiseChannelConfig, NoiseShape, TerrainArea, TerrainLayer, World,
 };

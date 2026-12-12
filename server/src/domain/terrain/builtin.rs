@@ -4,6 +4,7 @@
 //! 与后续系统读取的规则元数据。
 
 use super::{TerrainRegistrationError, TerrainRegistry, TerrainVisual};
+use super::definition::TerrainVisibility;
 
 fn visual(registry: &mut TerrainRegistry, id: &str, color: &str, pattern: &str) {
     registry.set_visual(
@@ -32,9 +33,11 @@ pub fn create_default_terrain_registry() -> Result<TerrainRegistry, TerrainRegis
     registry.register("deep_water", "深水", true, false, false, None)?;
     registry.register("wall", "墙", false, true, false, None)?;
     registry.register("cliff", "悬崖", false, true, false, None)?;
-    registry.register("valley", "谷地", true, false, true, None)?;
+    registry.register("valley", "谷地", false, false, true, None)?;
     registry.register("swamp", "沼泽", true, false, true, None)?;
-    registry.register("wetland", "湿地", true, false, true, None)?;
+    registry.register("wetland", "湿地", false, false, true, None)?;
+    registry.set_visibility("valley", TerrainVisibility::Restricted);
+    registry.set_visibility("wetland", TerrainVisibility::SlightlyRestricted);
 
     visual(&mut registry, "wasteland", "#67736c", "dust");
     visual(&mut registry, "grassland", "#82965e", "grass");
@@ -84,5 +87,11 @@ mod tests {
         let wall = registry.get("wall").unwrap();
         assert!(wall.blocks_movement);
         assert!(!wall.allows_air_absorption);
+        let valley = registry.get("valley").unwrap();
+        assert!(!valley.slows_movement);
+        assert_eq!(valley.visibility, TerrainVisibility::Restricted);
+        let wetland = registry.get("wetland").unwrap();
+        assert!(!wetland.slows_movement);
+        assert_eq!(wetland.visibility, TerrainVisibility::SlightlyRestricted);
     }
 }

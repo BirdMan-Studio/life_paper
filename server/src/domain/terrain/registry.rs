@@ -1,4 +1,4 @@
-use super::definition::{TerrainDefinition, TerrainId, TerrainVisual};
+use super::definition::{TerrainDefinition, TerrainId, TerrainVisibility, TerrainVisual};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -33,6 +33,7 @@ impl TerrainRegistry {
                 name: name.into(),
                 slows_movement,
                 blocks_movement,
+                visibility: TerrainVisibility::default(),
                 linear_damping: None,
                 angular_damping: None,
                 generates_oxygen,
@@ -50,6 +51,13 @@ impl TerrainRegistry {
         };
         definition.visual = visual;
         true
+    }
+
+    pub(super) fn set_visibility(&mut self, id: &str, visibility: TerrainVisibility) {
+        self.definitions
+            .get_mut(id)
+            .expect("registered terrain")
+            .visibility = visibility;
     }
 
     pub fn get(&self, id: &str) -> Option<&TerrainDefinition> {

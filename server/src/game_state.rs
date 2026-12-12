@@ -271,63 +271,206 @@ mod tests {
         std::fs::create_dir_all(root.join("instances")).unwrap();
         let terrains = Arc::new(crate::domain::create_default_terrain_registry().unwrap());
         let components = Arc::new(crate::domain::create_default_component_registry().unwrap());
-        let worlds = Arc::new(WorldDirectory::new_with_storage(terrains.clone(), root.join("worlds")).unwrap());
+        let worlds = Arc::new(
+            WorldDirectory::new_with_storage(terrains.clone(), root.join("worlds")).unwrap(),
+        );
         let state = GameState {
-            identity: GameIdentity::Local { token: "local-only-test".into() }, worlds: worlds.clone(), terrains: terrains.clone(), components: components.clone(),
+            identity: GameIdentity::Local {
+                token: "local-only-test".into(),
+            },
+            worlds: worlds.clone(),
+            terrains: terrains.clone(),
+            components: components.clone(),
             elements: Arc::new(crate::domain::create_default_element_registry().unwrap()),
-            ai_runtime: Arc::new(AiRuntime::new(crate::config::AiConfig { enabled: true, ..Default::default() }).unwrap()),
+            ai_runtime: Arc::new(
+                AiRuntime::new(crate::config::AiConfig {
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
             organism_instance_storage: Arc::new(root.join("instances")),
             organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let app = crate::api::game_router(state.clone());
-        let pack = serde_json::to_value(crate::tutorial::package("matter", &terrains, &components).unwrap()).unwrap();
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/import", "local-only-test", pack).await.0, StatusCode::CONFLICT);
-        let mut pack = serde_json::to_value(crate::tutorial::package("welcome", &terrains, &components).unwrap()).unwrap();
+        let pack = serde_json::to_value(
+            crate::tutorial::package("matter", &terrains, &components).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                "local-only-test",
+                pack
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let mut pack = serde_json::to_value(
+            crate::tutorial::package("welcome", &terrains, &components).unwrap(),
+        )
+        .unwrap();
         // A downloaded definition can differ from the engine's compiled catalog.
         pack["definition"]["id"] = json!("downloaded-first");
         pack["definition"]["map"]["level_id"] = json!("downloaded-map");
         pack["world"]["ground"]["seed"] = json!(999);
-        let mut invalid = pack.clone(); invalid["version"] = json!(2);
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/import", "local-only-test", invalid).await.0, StatusCode::BAD_REQUEST);
-        let mut invalid = pack.clone(); invalid["definition"]["map"]["size_px"] = json!(u64::MAX);
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/import", "local-only-test", invalid).await.0, StatusCode::BAD_REQUEST);
+        let mut invalid = pack.clone();
+        invalid["version"] = json!(2);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                "local-only-test",
+                invalid
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut invalid = pack.clone();
+        invalid["definition"]["map"]["size_px"] = json!(u64::MAX);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                "local-only-test",
+                invalid
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
         assert!(worlds.list_all().is_empty());
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/import", "central-token", pack.clone()).await.0, StatusCode::UNAUTHORIZED);
-        let (status, result) = request(&app, "POST", "/api/v1/worlds/tutorial/import", "local-only-test", pack.clone()).await;
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                "central-token",
+                pack.clone()
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, result) = request(
+            &app,
+            "POST",
+            "/api/v1/worlds/tutorial/import",
+            "local-only-test",
+            pack.clone(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{result}");
         let world_id = result["data"]["id"].as_str().unwrap();
         let id = Uuid::parse_str(world_id).unwrap();
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/import", "local-only-test", pack.clone()).await.1["data"]["id"], world_id);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                "local-only-test",
+                pack.clone()
+            )
+            .await
+            .1["data"]["id"],
+            world_id
+        );
         let progress_path = format!("/api/v1/worlds/{world_id}/tutorial");
-        let progress = request(&app, "GET", &progress_path, "local-only-test", Value::Null).await.1;
+        let progress = request(&app, "GET", &progress_path, "local-only-test", Value::Null)
+            .await
+            .1;
         assert_eq!(progress["data"]["id"], "downloaded-first");
         assert_eq!(progress["data"]["completed"], false);
         let model = &progress["data"]["models"][0];
         let body = model["composition"]["root_body"].as_str().unwrap();
-        let (status, instance) = request(&app, "POST", &format!("/api/v1/worlds/{world_id}/organisms"), "local-only-test", json!({
-            "model_id": model["id"], "local_model": model,
-            "initial_contents": { (body): { "non_gas_contents_mg": {"water": 100.0} } }
-        })).await;
+        let (status, instance) = request(
+            &app,
+            "POST",
+            &format!("/api/v1/worlds/{world_id}/organisms"),
+            "local-only-test",
+            json!({
+                "model_id": model["id"], "local_model": model,
+                "initial_contents": { (body): { "non_gas_contents_mg": {"water": 100.0} } }
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED, "{instance}");
         let organism_id = Uuid::parse_str(instance["data"]["id"].as_str().unwrap()).unwrap();
         let snapshot = worlds.read_world(id, 1).unwrap();
         assert_eq!(snapshot.ground_config().unwrap().seed, 999);
         let organism = &snapshot.organisms[&organism_id];
         let metadata = worlds.get(id).unwrap();
-        let output = state.ai_runtime.run_scheduled(&root.join("instances").join(organism_id.to_string()), state.organism_model_storage_lock.clone(),
-            AiContext::new(&metadata, snapshot.clone(), organism, state.elements.clone())).await.unwrap();
+        let output = state
+            .ai_runtime
+            .run_scheduled(
+                &root.join("worlds").join(world_id).join("organisms").join(organism_id.to_string()),
+                state.organism_model_storage_lock.clone(),
+                AiContext::new(
+                    &metadata,
+                    snapshot.clone(),
+                    organism,
+                    state.elements.clone(),
+                ),
+            )
+            .await
+            .unwrap();
         assert!(output.report.ok, "{:?}", output.report);
         assert!(!output.report.commands.is_empty());
-        assert!(worlds.commit_tick(id, &snapshot, vec![AiCommit { organism_id, expected_calls: 0, report: output.report, memory: output.memory }]).unwrap());
+        assert!(
+            worlds
+                .commit_tick(
+                    id,
+                    &snapshot,
+                    vec![AiCommit {
+                        organism_id,
+                        expected_calls: 0,
+                        report: output.report,
+                        memory: output.memory
+                    }]
+                )
+                .unwrap()
+        );
         let updated = worlds.read_world(id, 1).unwrap();
         assert!(!updated.matter.ejecta.is_empty());
         assert!(updated.tutorial.as_ref().unwrap().completed);
-        let restored = WorldDirectory::new_with_storage(terrains.clone(), root.join("worlds")).unwrap();
-        assert!(restored.read_world(id, 1).unwrap().tutorial.as_ref().unwrap().completed);
+        let restored =
+            WorldDirectory::new_with_storage(terrains.clone(), root.join("worlds")).unwrap();
+        assert!(
+            restored
+                .read_world(id, 1)
+                .unwrap()
+                .tutorial
+                .as_ref()
+                .unwrap()
+                .completed
+        );
         let key = crate::transfer::tests::key();
-        let signed_state = GameState { identity: GameIdentity::Signed { server_id: "remote".into(), public_key: key.public_key().as_ref().into() }, ..state.clone() };
+        let signed_state = GameState {
+            identity: GameIdentity::Signed {
+                server_id: "remote".into(),
+                public_key: key.public_key().as_ref().into(),
+            },
+            ..state.clone()
+        };
         let token = transfer::sign(&key, "game-entry", "remote", 1, ()).unwrap();
-        assert_eq!(request(&crate::api::game_router(signed_state), "POST", "/api/v1/worlds/tutorial/import", &token, pack).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            request(
+                &crate::api::game_router(signed_state),
+                "POST",
+                "/api/v1/worlds/tutorial/import",
+                &token,
+                pack
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         state.ai_runtime.shutdown().await;
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -455,7 +598,7 @@ mod tests {
         assert_eq!(instance["data"]["owner_user_id"], 7);
         let id = instance["data"]["id"].as_str().unwrap();
         assert_eq!(
-            std::fs::read(root.join("instances").join(id).join("lib/asset.bin")).unwrap(),
+            std::fs::read(root.join("worlds").join(world_id).join("organisms").join(id).join("lib/asset.bin")).unwrap(),
             [0, 255, 128]
         );
         let files = format!("{path}/{id}/files?path=main.py");
@@ -601,32 +744,114 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert!(worlds.get(Uuid::parse_str(world_id).unwrap()).is_none());
-        assert!(!root.join("instances").join(id).exists());
+        assert!(!root.join("worlds").join(world_id).join("organisms").join(id).exists());
         assert!(
             WorldDirectory::new_with_storage(state.terrains.clone(), root.join("worlds"))
                 .unwrap()
                 .list_all()
                 .is_empty()
         );
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/matter", &token, Value::Null).await.0, StatusCode::CONFLICT);
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/missing", &token, Value::Null).await.0, StatusCode::NOT_FOUND);
-        let (status, tutorial) = request(&app, "POST", "/api/v1/worlds/tutorial/welcome", &token, Value::Null).await;
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/matter",
+                &token,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/missing",
+                &token,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, tutorial) = request(
+            &app,
+            "POST",
+            "/api/v1/worlds/tutorial/welcome",
+            &token,
+            Value::Null,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let tutorial_id = tutorial["data"]["id"].as_str().unwrap();
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/welcome", &token, Value::Null).await.1["data"]["id"], tutorial_id);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/welcome",
+                &token,
+                Value::Null
+            )
+            .await
+            .1["data"]["id"],
+            tutorial_id
+        );
         let state_path = format!("/api/v1/worlds/{tutorial_id}/tutorial");
-        let progress = request(&app, "GET", &state_path, &token, Value::Null).await.1;
+        let progress = request(&app, "GET", &state_path, &token, Value::Null)
+            .await
+            .1;
         assert_eq!(progress["data"]["completed"], false);
         assert_eq!(progress["data"]["panels"][0]["title"], "欢迎来到生命实验场");
         let another_user = transfer::sign(&key, "game-entry", "game-1", 8, ()).unwrap();
-        assert_eq!(request(&app, "GET", &state_path, &another_user, Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            request(&app, "GET", &state_path, &another_user, Value::Null)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
         let signed = transfer::sign(&key, "model-bundle", "game-1", 7, &bundle).unwrap();
-        assert_eq!(request(&app, "POST", &format!("/api/v1/worlds/{tutorial_id}/organisms"), &token,
-            json!({"model_id": model.id, "model_bundle": signed})).await.0, StatusCode::CREATED);
-        assert_eq!(request(&app, "GET", &state_path, &token, Value::Null).await.1["data"]["completed"], true);
-        let restored = WorldDirectory::new_with_storage(state.terrains.clone(), root.join("worlds")).unwrap();
-        assert!(restored.read_world(Uuid::parse_str(tutorial_id).unwrap(), 7).unwrap().tutorial.as_ref().unwrap().completed);
-        assert_eq!(request(&app, "POST", "/api/v1/worlds/tutorial/matter", &token, Value::Null).await.0, StatusCode::OK);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                &format!("/api/v1/worlds/{tutorial_id}/organisms"),
+                &token,
+                json!({"model_id": model.id, "model_bundle": signed})
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            request(&app, "GET", &state_path, &token, Value::Null)
+                .await
+                .1["data"]["completed"],
+            true
+        );
+        let restored =
+            WorldDirectory::new_with_storage(state.terrains.clone(), root.join("worlds")).unwrap();
+        assert!(
+            restored
+                .read_world(Uuid::parse_str(tutorial_id).unwrap(), 7)
+                .unwrap()
+                .tutorial
+                .as_ref()
+                .unwrap()
+                .completed
+        );
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                "/api/v1/worlds/tutorial/matter",
+                &token,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
         drop(app);
         drop(logs);
         std::fs::remove_dir_all(root).unwrap();

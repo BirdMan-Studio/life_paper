@@ -5,10 +5,13 @@ mod db;
 mod domain;
 mod game;
 mod game_registry;
-mod relay;
 mod game_state;
 mod observability;
+mod relay;
 pub mod startup;
 mod state;
 mod transfer;
 mod tutorial;
+
+#[doc(hidden)]
+pub mod terrain_preview;

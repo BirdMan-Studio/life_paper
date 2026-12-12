@@ -71,7 +71,12 @@ pub async fn run(
         }
 
         for (&id, tick) in &mut ticks {
-            if tick.running == 0 && tick.pending.is_empty() && !tick.committing && !tick.finished {
+            if tick.running == 0
+                && tick.pending.is_empty()
+                && !tick.committing
+                && !tick.finished
+                && Instant::now() >= tick.next_tick
+            {
                 tick.committing = true;
                 let worlds = worlds.clone();
                 let snapshot = tick.snapshot.clone();
@@ -163,7 +168,7 @@ pub async fn run(
             let snapshot = tick.snapshot.clone();
             let runtime = runtime.clone();
             let elements = elements.clone();
-            let source = instance_storage.join(organism_id.to_string());
+            let source = worlds.instance_dir(id, &instance_storage).join(organism_id.to_string());
             let storage_lock = model_storage_lock.clone();
             let handle = jobs.spawn(async move {
                 let organism = &snapshot.organisms[&organism_id];

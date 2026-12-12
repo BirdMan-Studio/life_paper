@@ -1,31 +1,85 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { organismApi, apiRequest } from '../api/http'
+import { organismApi, apiRequest, worldApi, downloadLocalModel } from '../api/http'
 import { ArrowLeft, BookOpen, ChevronRight, Crosshair, FileText, HardDrive, LogIn, Pause, Play, Plus, RefreshCw, Users } from 'lucide-vue-next'
+import LocalSaveList from '../components/LocalSaveList.vue'
+
+import { localWorlds } from '../api/localWorlds'
+import ReplayBar from '../components/ReplayBar.vue'
 import WorldScene from '../components/WorldScene.vue'
 import ModelDetailView from './ModelDetailView.vue'
 import OrganismLogDialog from '../components/OrganismLogDialog.vue'
 import SpawnOrganismDialog from '../components/SpawnOrganismDialog.vue'
 import { useI18n } from '../i18n'
+import { terrainTileName } from '../rendering/terrain'
 
 const props = defineProps({ worlds: Array, tutorials: Array, gameServers: Array, worldMode: { type: String, default: 'multiplayer' }, worldReady: { type: Boolean, default: true }, activeWorld: Object, ground: Object, wallet: Object, models: Array, loading: Boolean, createLocalWorld: Function, openTutorial: Function })
 const emit = defineEmits(['select-mode', 'select-tutorial', 'select-world', 'close-world', 'refresh-worlds', 'toggle-world', 'notify'])
 const modes = [{ id: 'singleplayer', label: '单人', icon: HardDrive }, { id: 'multiplayer', label: '多人', icon: Users }, { id: 'tutorial', label: '教程', icon: BookOpen }]
 const { t } = useI18n()
 const selectedWorldId = ref(null)
+const replayOpen = ref(false), replayFrame = ref(null), replayPlaying = ref(false)
+const recordedGround = ref(null)
+let sourceGround
+function displayFrame(frame){
+  if (frame.ground !== sourceGround)
+    recordedGround.value = { ...frame.ground, terrains:props.ground?.terrains }
+  sourceGround=frame.ground
+  replayFrame.value=frame
+}
+function closeReplay(){
+  replayOpen.value=false
+  sourceGround=null
+  recordedGround.value=null
+  replayFrame.value=null
+  replayPlaying.value=false
+  tileHover.value=null
+  refreshOrganismStates()
+}
+watch(selectedWorldId,()=>{ if(replayOpen.value)closeReplay() })
 const editingOrganism = ref(null)
 const logsOrganism = ref(null)
 const worldScene = ref(null)
 const instanceProgramApi = computed(() => editingOrganism.value ? organismApi.program(selectedWorldId.value, editingOrganism.value.id) : null)
 const createBusy = ref(false)
 const creatingWorld = ref(false), worldName = ref('')
+const worldSeed = ref(''), worldType = ref('normal'), fixedSpawn = ref(false)
+const spawnX = ref(0), spawnY = ref(0)
 const localMode = computed(() => props.worldMode === 'singleplayer')
 const modeLabel = computed(() => modes.find(mode => mode.id === props.worldMode)?.label || '')
+const editingSave = ref(null), saveBusy = ref(false), saveName = ref(''), confirmDelete = ref(false), saveError = ref('')
+watch(localMode, () => { editingSave.value = null })
+function editSave(world) {
+  editingSave.value = world
+  saveName.value = world.name
+  confirmDelete.value = false
+  saveError.value = ''
+}
+async function commitSave(remove) {
+  if (!localMode.value || !editingSave.value || saveBusy.value || remove !== confirmDelete.value) return
+  const name = saveName.value.trim()
+  if (!remove && (!name || name === editingSave.value.name)) return
+  saveBusy.value = true
+  saveError.value = ''
+  try {
+    await localWorlds.editSave(editingSave.value.id, remove ? null : name)
+    editingSave.value = null
+    emit('refresh-worlds')
+    emit('notify', remove ? '单人世界已删除' : '世界已重命名')
+  } catch (error) {
+    saveError.value = error.message || String(error)
+  } finally {
+    saveBusy.value = false
+  }
+}
 const showOrganisms = ref(true)
 const showMatter = ref(true)
 const tileHover = ref(null)
+const hoveredTerrain = computed(() => props.ground?.terrains?.find(item => item.id === tileHover.value?.key))
+const tileVisibility = computed(() => ({ restricted: '视野受限', slightly_restricted: '视野略受限' })[hoveredTerrain.value?.visibility])
 const organisms = ref([])
 const addingOrganism = ref(false)
+const vFocus = { mounted: element => element.focus() }
 const spawnModel = ref(null)
 const organismBusy = ref(false)
 const organismsLoading = ref(false)
@@ -84,7 +138,7 @@ let polling = false
 async function refreshOrganismStates() {
   const worldId = selectedWorldId.value
   const revision = organismRequest
-  if (!worldId || !props.worldReady || polling || organismsLoading.value || organismBusy.value) return
+  if (replayOpen.value || !worldId || !props.worldReady || polling || organismsLoading.value || organismBusy.value) return
   polling = true
   try {
     const result = await organismApi.list(worldId)
@@ -109,7 +163,25 @@ const selectedWorld = computed(() => props.worlds?.find(world => world.id === se
 const soupTotal = computed(() => props.wallet?.bio_soup?.reduce((sum, item) => sum + item.amount, 0) || 0)
 
 function openWorld(world) { selectedWorldId.value = world.id; emit('select-world', world.id) }
-function showWorldList() { selectedWorldId.value = null; emit('close-world') }
+const returningToList = ref(false)
+const creaturePanelOpen = ref(false)
+watch(selectedWorldId, () => { creaturePanelOpen.value = props.worldMode === 'tutorial' })
+async function showWorldList() {
+  if (returningToList.value) return
+  const world = selectedWorld.value
+  returningToList.value = true
+  try {
+    if (world?.status === 'active') await worldApi.pause(world.id)
+    if (selectedWorldId.value !== world?.id) return
+    selectedWorldId.value = null
+    emit('close-world')
+    emit('refresh-worlds')
+  } catch (error) {
+    emit('notify', error.message, 'error')
+  } finally {
+    returningToList.value = false
+  }
+}
 function chooseMode(mode) { selectedWorldId.value = null; creatingWorld.value = false; emit('select-mode', mode) }
 function locateOrganism(organism) {
   showOrganisms.value = true
@@ -119,11 +191,22 @@ function locateOrganism(organism) {
 async function createSavedWorld() {
   if (createBusy.value) return
   createBusy.value = true
-  try { await props.createLocalWorld?.(worldName.value.trim()); creatingWorld.value = false }
+  try {
+    await props.createLocalWorld?.(worldName.value.trim(), {
+      seed: worldSeed.value.trim() || null,
+      world_type: worldType.value,
+      spawn_point: fixedSpawn.value ? { x: spawnX.value, y: spawnY.value } : null,
+    })
+    creatingWorld.value = false
+  }
   catch (error) { emit('notify', error.message, 'error') }
   finally { createBusy.value = false }
 }
-function newLocalWorld() { worldName.value = ''; creatingWorld.value = true }
+function newLocalWorld() {
+  worldName.value = ''; worldSeed.value = ''; worldType.value = 'normal'
+  fixedSpawn.value = false; spawnX.value = 0; spawnY.value = 0
+  creatingWorld.value = true
+}
 watch([selectedWorldId, () => props.worldReady], async ([worldId, ready]) => {
   editingOrganism.value = null
   logsOrganism.value = null
@@ -151,7 +234,10 @@ async function addOrganism(initialContents) {
   const worldId = selectedWorldId.value
   organismBusy.value = true
   try {
-    const result = await organismApi.create(worldId, spawnModel.value.id, initialContents, props.worldMode === 'tutorial' ? spawnModel.value : undefined)
+    const model = spawnModel.value
+    const localModel = props.worldMode === 'tutorial' ? model : localMode.value ? await downloadLocalModel(model) : undefined
+    if (selectedWorldId.value !== worldId) return
+    const result = await organismApi.create(worldId, model.id, initialContents, localModel)
     if (selectedWorldId.value === worldId) {
       organisms.value.push(result.data)
       addingOrganism.value = false
@@ -165,7 +251,25 @@ async function addOrganism(initialContents) {
 <template>
   <ModelDetailView v-if="editingOrganism" :key="editingOrganism.id" :model="editingOrganism" :program-api="instanceProgramApi" instance-mode @back="editingOrganism = null" />
   <section v-else class="content world-hub">
-    <template v-if="worldMode === null">
+    <template v-if="creatingWorld">
+      <button class="world-back-btn" type="button" :disabled="createBusy" @click="creatingWorld = false"><ArrowLeft :size="17" />返回世界列表</button>
+      <form class="world-create-form" @submit.prevent="createSavedWorld">
+        <h2>创建单人世界</h2>
+        <fieldset :disabled="createBusy">
+          <label>世界名称<input v-model="worldName" v-focus required maxlength="128" /></label>
+          <label>种子<input v-model="worldSeed" inputmode="numeric" pattern="[0-9]+" maxlength="20" placeholder="留空则随机生成" /></label>
+          <label>世界类型<select v-model="worldType"><option value="normal">普通</option><option value="flat">平坦</option></select></label>
+          <small>{{ worldType === 'flat' ? '平地保留现有水域和围墙覆盖层。' : '直接通过种子生成地形，不添加水域和围墙覆盖层。' }}</small>
+          <label class="spawn-check"><input v-model="fixedSpawn" type="checkbox" />固定出生点</label>
+          <div v-if="fixedSpawn" class="spawn-coordinates">
+            <label>X<input v-model.number="spawnX" required type="number" step="1" min="-2147479551" max="2147479551" /></label>
+            <label>Y<input v-model.number="spawnY" required type="number" step="1" min="-2147479551" max="2147479551" /></label>
+          </div>
+        </fieldset>
+        <div class="modal-actions"><button class="primary-btn" :disabled="createBusy || !worldName.trim()">{{ createBusy ? '正在创建…' : '创建世界' }}</button></div>
+      </form>
+    </template>
+    <template v-else-if="worldMode === null">
       <div class="world-list-heading"><div><span class="eyebrow cyan-text">LIFE PAPER</span><h2>世界中枢</h2></div></div>
       <div class="world-mode-list"><button v-for="mode in modes" :key="mode.id" class="world-mode-option" @click="chooseMode(mode.id)"><component :is="mode.icon" :size="25" /><strong>{{ mode.label }}</strong><ChevronRight :size="18" /></button></div>
     </template>
@@ -177,6 +281,25 @@ async function addOrganism(initialContents) {
       <div v-if="!tutorials?.length" class="empty-state">暂无教程</div>
       <div class="tutorial-track"><div class="tutorial-graph" :style="{ width: `${tutorialGraph.width}px`, height: `${tutorialGraph.height}px` }"><svg aria-hidden="true" class="tutorial-connections" :width="tutorialGraph.width" :height="tutorialGraph.height"><path v-for="edge in tutorialGraph.edges" :key="edge.id" :d="edge.path" /></svg><button v-for="tutorial in tutorialGraph.nodes" :key="tutorial.id" class="tutorial-node" :style="{ left: `${tutorial.x}px`, top: `${tutorial.y}px` }" :class="{ locked: tutorialLocked(tutorial) }" :disabled="openingTutorial || tutorialLocked(tutorial)" :title="tutorialLocked(tutorial) ? '需要先通关前置教程' : tutorial.title" @click="openTutorial(tutorial)"><span class="tutorial-node-number">{{ tutorial.index + 1 }}</span><span><strong>{{ tutorial.title }}</strong><small>{{ tutorial.description }}</small><small v-if="worlds.some(world => world.tutorial_id === tutorial.id && world.tutorial_completed)">已通关</small></span><ChevronRight :size="18" /></button></div></div>
     </div>
+    <template v-else-if="localMode && !selectedWorld">
+      <LocalSaveList :worlds="worlds" :busy="createBusy" @create="newLocalWorld" @refresh="emit('refresh-worlds')" @open="openWorld" @edit="editSave"/>
+      <Teleport to="body">
+        <div v-if="editingSave" class="modal-backdrop" @click.self="!saveBusy && (editingSave=null)" @keydown.esc="!saveBusy && (editingSave=null)">
+          <div class="action-dialog" role="dialog" aria-modal="true" aria-labelledby="save-title">
+            <h3 id="save-title">{{ confirmDelete ? '确认删除世界？' : '编辑单人世界' }}</h3>
+            <p v-if="confirmDelete" class="dialog-message">「{{ editingSave.name }}」的存档和录像将永久删除，模型仓库不受影响。</p>
+            <label v-else class="save-field">世界名称<input v-model="saveName" v-focus maxlength="128" :disabled="saveBusy" @keyup.enter="commitSave(false)" /></label>
+            <p v-if="saveError" role="alert" class="dialog-message" style="color:#ffafa5">{{saveError}}</p>
+            <div class="modal-actions">
+              <button v-if="!confirmDelete" class="ghost-btn" style="margin-right:auto;color:#ffafa5" :disabled="saveBusy" @click="confirmDelete=true;saveError=''">删除世界</button>
+              <button class="ghost-btn" :disabled="saveBusy" @click="confirmDelete ? editSave(editingSave) : editingSave=null">取消</button>
+              <button v-if="confirmDelete" class="primary-btn dialog-danger" :disabled="saveBusy" @click="commitSave(true)">确认删除</button>
+              <button v-else class="primary-btn" :disabled="saveBusy || !saveName.trim() || saveName.trim()===editingSave.name" @click="commitSave(false)">保存名称</button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
+    </template>
     <div v-else-if="!worlds?.length" class="empty-state world-list-empty">
       <h3>{{ worldMode === 'multiplayer' ? '暂无多人世界' : '暂无单人存档' }}</h3>
       <p v-if="worldMode === 'multiplayer' && gameServers && !gameServers.length">暂无在线世界服务器</p>
@@ -186,36 +309,48 @@ async function addOrganism(initialContents) {
     <template v-else-if="!selectedWorld">
       <div class="world-list-heading"><div><span class="eyebrow cyan-text">{{ modeLabel }}</span><h2>{{ t('world.listTitle') }}</h2><p>{{ t('world.listSubtitle') }}</p></div><span class="world-list-count">{{ worlds.length }}</span><button v-if="localMode" class="icon-btn" title="新建本地世界" :disabled="createBusy" @click="newLocalWorld"><Plus :size="17" /></button><button class="icon-btn" title="刷新世界列表" @click="emit('refresh-worlds')"><RefreshCw :size="17" /></button></div>
       <div class="world-list-grid">
-        <button v-for="world in worlds" :key="world.id" class="world-list-item" :class="{ selected: world.id === activeWorld?.id }" @click="openWorld(world)">
+        <div v-for="world in worlds" :key="world.id" class="save-row">
+        <button class="world-list-item" :class="{ selected: world.id === activeWorld?.id }" @click="openWorld(world)">
           <span class="world-list-icon"><i class="live-dot" :class="{ paused: world.status !== 'active' }"></i></span>
           <span class="world-list-main"><strong>{{ world.name }}</strong><small>{{ world.server_name || world.level_id }}<template v-if="world.kind"> · {{ world.kind }}</template></small><em v-if="world.status">{{ world.status === 'active' ? t('world.running') : t('world.paused') }}</em></span>
           <ChevronRight :size="18" />
         </button>
+        </div>
       </div>
+
     </template>
     <template v-else>
-      <div class="world-workspace-header">
-        <button class="world-back-btn" title="返回世界列表" @click="showWorldList"><ArrowLeft :size="17" /><span>{{ t('world.listTitle') }}</span></button>
-        <div class="world-workspace-title"><span class="eyebrow cyan-text">{{ t('labels.worldMap') }}</span><h2>{{ selectedWorld.name }}</h2></div>
-        <button v-if="selectedWorld.status" class="ghost-btn world-pause" @click="emit('toggle-world')"><Pause v-if="selectedWorld.status === 'active'" :size="14" /><Play v-else :size="14" />{{ selectedWorld.status === 'active' ? t('world.pause') : t('world.resume') }}</button>
-      </div>
-      <div class="world-workspace">
+      <div class="world-workspace" :class="{replaying:replayOpen}">
+        <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" @frame="displayFrame" @playing="replayPlaying=$event" @close="closeReplay"/>
         <div class="world-map-panel">
-          <div class="world-map-meta">
-            <span>{{ selectedWorld.level_id }}</span>
-            <div class="layer-options" role="group" aria-label="地图叠加层">
-              <label><input v-model="showOrganisms" type="checkbox" />生物层</label>
-              <label><input v-model="showMatter" type="checkbox" />汤层</label>
-            </div>
-            <span v-if="selectedWorld.status" class="world-map-status"><i class="live-dot" :class="{ paused: selectedWorld.status !== 'active' }"></i>{{ selectedWorld.status === 'active' ? t('world.running') : t('world.paused') }}</span>
-          </div>
-          <WorldScene ref="worldScene" :ground="ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="organisms" @tile-hover="tileHover = $event" />
-          <div v-if="tileHover" class="tile-inspector"><b>({{ tileHover.x }}, {{ tileHover.y }}) · {{ tileHover.key }}</b><span>高度 {{ tileHover.height }}%　干湿 {{ tileHover.moisture }}%</span><span>营养 {{ tileHover.nutrients }}%　温度 {{ tileHover.temperature }}%</span></div>
+          <WorldScene ref="worldScene" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
+            <template #controls>
+              <details class="map-layer-menu">
+                <summary>图层</summary>
+                <div class="layer-options" role="group" aria-label="地图叠加层">
+                  <label><input v-model="showOrganisms" type="checkbox" />生物层</label>
+                  <label><input v-model="showMatter" type="checkbox" />汤层</label>
+                </div>
+              </details>
+            </template>
+          </WorldScene>
         </div>
-        <aside class="world-creature-panel">
+      <div class="world-workspace-header">
+        <div class="world-back-control">
+          <button class="world-back-btn" aria-describedby="world-back-hint" :disabled="returningToList" @click="showWorldList"><ArrowLeft :size="16" /><span>返回世界列表</span></button>
+          <span id="world-back-hint" class="world-back-hint" role="tooltip">返回时会自动暂停模拟</span>
+        </div>
+        <button v-if="!replayOpen" class="ghost-btn" @click="replayOpen=true">录像回放</button>
+        <button v-if="!replayOpen && selectedWorld.status" class="ghost-btn world-pause" :disabled="returningToList" @click="emit('toggle-world')"><Pause v-if="selectedWorld.status === 'active'" :size="14" /><Play v-else :size="14" />{{ selectedWorld.status === 'active' ? t('world.pause') : t('world.resume') }}</button>
+      </div>
+          <div v-if="tileHover" class="tile-inspector"><b>({{ tileHover.x }}, {{ tileHover.y }}) · {{ terrainTileName(tileHover, hoveredTerrain?.name) }}</b><span>高度 {{ tileHover.height }}%　干湿 {{ tileHover.moisture }}%</span><span>营养 {{ tileHover.nutrients }}%　温度 {{ tileHover.temperature }}%</span><span v-if="tileVisibility">{{ tileVisibility }}</span></div>
+        <div v-if="!replayOpen" class="world-overlay world-creature-overlay" :class="{ 'is-open': creaturePanelOpen }">
+          <button type="button" class="world-creature-toggle" :aria-expanded="creaturePanelOpen" aria-controls="world-creature-panel" @click="creaturePanelOpen = !creaturePanelOpen">
+            {{ tutorialState ? '生物与教程' : t('world.creatures') }} <ChevronRight :size="14" />
+          </button>
+        <aside v-show="creaturePanelOpen" id="world-creature-panel" class="world-creature-panel">
           <section v-if="tutorialState" class="tutorial-instructions" aria-label="教程任务"><template v-for="panel in tutorialState.panels" :key="panel.event_id"><h3 v-if="panel.title">{{ panel.title }}</h3><p v-if="panel.message">{{ panel.message }}</p><ol v-if="panel.steps"><li v-for="step in panel.steps" :key="step">{{ step }}</li></ol></template><strong v-if="tutorialState.completed">已通关</strong></section>
-          <div class="world-creature-heading"><div><span class="eyebrow">{{ t('world.creatureEyebrow') }}</span><h3>{{ t('world.creatures') }}</h3></div><button v-if="!localMode" class="icon-btn" title="添加生物" :disabled="organismBusy || organismsLoading" @click="addingOrganism = !addingOrganism"><Plus :size="17" /></button></div>
-          <div v-if="addingOrganism" class="organism-picker"><button v-for="model in spawnModels" :key="model.id" :disabled="organismBusy || organismsLoading" @click="spawnModel = model">{{ model.name }}</button><small v-if="!spawnModels.length">{{ t('world.noCreaturesHint') }}</small></div>
+          <div class="world-creature-heading"><div><span class="eyebrow">{{ t('world.creatureEyebrow') }}</span><h3>{{ t('world.creatures') }}</h3></div><button class="ghost-btn" type="button" aria-haspopup="dialog" :disabled="organismBusy" @click="addingOrganism = true"><Plus :size="15" /> 创建生物</button></div>
           <div v-if="organismsLoading" class="world-creature-empty">{{ t('world.loading') }}</div>
           <div v-else-if="!organisms.length" class="world-creature-empty"><span class="component-glyph violet"><Plus :size="17" /></span><strong>{{ t('world.noCreatures') }}</strong><small>{{ t('world.noCreaturesHint') }}</small></div>
           <div v-else class="world-creature-list">
@@ -231,16 +366,141 @@ async function addOrganism(initialContents) {
           </div>
           <div class="world-resource-line"><span>{{ t('world.soup') }}</span><strong>{{ soupTotal }}</strong></div>
         </aside>
+        </div>
       </div>
       <OrganismLogDialog v-if="logsOrganism" :world-id="selectedWorldId" :organism="logsOrganism" @close="logsOrganism = null" @updated="logsOrganism.ai = $event" />
-      <SpawnOrganismDialog v-if="spawnModel" :key="spawnModel.id" :model="spawnModel" :busy="organismBusy" @close="spawnModel = null" @confirm="addOrganism" />
+      <Teleport to="body">
+        <div v-if="addingOrganism && !spawnModel" class="modal-backdrop" @click.self="addingOrganism = false">
+          <div class="action-dialog" role="dialog" aria-modal="true" aria-labelledby="world-model-picker-title" @keydown.esc.stop="addingOrganism = false">
+            <h3 id="world-model-picker-title">{{ worldMode === 'tutorial' ? '选择教程模型' : '从模型仓库选择生物' }}</h3>
+            <div class="organism-picker world-model-picker">
+              <button v-for="model in spawnModels" :key="model.id" type="button" @click="spawnModel = model">{{ model.name }}</button>
+              <small v-if="!spawnModels.length">{{ worldMode === 'tutorial' ? '当前教程暂无可用模型。' : '模型仓库为空，请先创建生物模型。' }}</small>
+            </div>
+            <div class="modal-actions"><button type="button" class="ghost-btn" v-focus @click="addingOrganism = false">取消</button></div>
+          </div>
+        </div>
+        <SpawnOrganismDialog v-if="spawnModel" :key="spawnModel.id" :model="spawnModel" :busy="organismBusy" @close="spawnModel = null" @confirm="addOrganism" />
+      </Teleport>
     </template>
     </template>
-    <div v-if="creatingWorld" class="modal-backdrop" @click.self="!createBusy && (creatingWorld = false)"><form class="action-dialog" role="dialog" aria-modal="true" aria-label="新建单人世界" @submit.prevent="createSavedWorld"><h3>新建单人世界</h3><label class="local-world-name">世界名称<input v-model="worldName" required maxlength="128" autofocus :disabled="createBusy" /></label><div class="modal-actions"><button type="button" class="ghost-btn" :disabled="createBusy" @click="creatingWorld = false">取消</button><button class="primary-btn" :disabled="createBusy || !worldName.trim()"><Plus :size="15" />创建</button></div></form></div>
   </section>
 </template>
 
+<style scoped>
+.save-field {display:grid;gap:8px;margin:20px 0;color:#a8bdcf;font-size:13px}
+.save-field input {background:#091420;color:#ebf4ff;border:1px solid #354c60;padding:10px;border-radius:6px;min-width:0}
+.action-dialog button:disabled {opacity:.45;cursor:default}
+.save-row { display:flex; gap:6px; align-items:stretch; min-width:0; }
+.save-row .world-list-item { flex:1; min-width:0; }
+.world-create-form { max-width: 520px; margin: 24px auto; padding: clamp(16px, 4vw, 28px); border: 1px solid var(--line); border-radius: 10px; background: #111c2a; }
+.world-create-form fieldset { display: grid; gap: 14px; border: 0; margin: 20px 0 0; padding: 0; min-width: 0; }
+.world-create-form label { display: grid; gap: 6px; font-size: 13px; }
+.world-create-form input:not([type=checkbox]), .world-create-form select { width: 100%; min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0c1520; color: inherit; }
+.world-create-form small { color: var(--muted); }
+.world-create-form .spawn-check { display: flex; align-items: center; }
+.spawn-coordinates { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+.world-model-picker { max-height: 50dvh; overflow: auto; margin-top: 12px; }
+.map-layer-menu { position: relative; border-left: 1px solid #ffffff26; }
+.map-layer-menu summary { cursor: pointer; padding: 7px; font-size: 12px; white-space: nowrap; }
+.map-layer-menu .layer-options {
+  position: absolute; right: 0; bottom: calc(100% + 28px);
+  display: grid; gap: 10px; padding: 12px;
+  border: 1px solid #ffffff26; border-radius: 8px;
+  background: rgba(11, 20, 31, .93);
+}
+.world-workspace {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: block;
+  background: #0b141d;
+  --hud-gap: 12px;
+}
+.world-workspace .world-map-panel { position: absolute; inset: 0; border: 0; }
+.world-workspace .world-map-panel :deep(.world-canvas) { width: 100%; height: 100% !important; }
+.world-workspace-header, .world-overlay, .world-workspace .tile-inspector {
+  position: absolute;
+  margin: 0;
+}
+.world-workspace-header button, .world-overlay, .world-workspace .tile-inspector {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(11, 20, 31, .8);
+  backdrop-filter: blur(10px);
+}
+.world-workspace-header {
+  inset: var(--hud-gap) auto auto var(--hud-gap);
+  height: auto;
+  padding: 0;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.world-workspace-header button {
+  height: 34px;
+  padding: 0 9px;
+  color: #e0edf6;
+  white-space: nowrap;
+}
+.world-workspace-header button:hover { background: rgba(30, 47, 62, .92); }
+.world-workspace-header button:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+.world-workspace-header { z-index: 4; }
+.world-back-control { position: relative; }
+.world-back-hint {
+  position: absolute; top: calc(100% + 6px); left: 0;
+  display: none; padding: 6px 9px; border-radius: 5px;
+  background: #172536; color: #e0edf6; font-size: 12px;
+  white-space: nowrap; pointer-events: none;
+}
+.world-back-control:hover .world-back-hint,
+.world-back-control:focus-within .world-back-hint { display: block; }
+.world-workspace-title { min-width: 0; }
+.world-workspace-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.world-overlay { top: var(--hud-gap); max-width: calc(50% - 16px); }
+.world-layer-overlay { left: var(--hud-gap); }
+.world-creature-overlay { right: var(--hud-gap); width: max-content; z-index: 3; }
+.world-creature-overlay.is-open { width: 320px; }
+.world-creature-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; padding: 10px 12px; border: 0; background: transparent;
+  color: #e0edf6; cursor: pointer; font-size: 13px;
+}
+.world-creature-toggle:hover { color: var(--cyan); }
+.is-open .world-creature-toggle svg { transform: rotate(90deg); }
+.world-overlay summary { padding: 10px 12px; cursor: pointer; color: #e0edf6; font-size: 13px; }
+.world-overlay summary:hover { color: var(--cyan); }
+.world-creature-heading .ghost-btn { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.world-overlay .world-map-meta { height: auto; flex-wrap: wrap; gap: 8px; padding: 10px; border: 0; }
+.world-overlay .layer-options { flex-wrap: wrap; }
+.world-overlay .world-creature-panel {
+  width: min(320px, 100%);
+  min-height: 0;
+  max-height: max(0px, calc(100dvh - 160px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: block;
+  border: 0;
+  background: transparent;
+}
+.world-workspace .tile-inspector { inset: auto auto var(--hud-gap) var(--hud-gap); pointer-events: none; }
+@media (max-width: 600px) {
+
+  .world-creature-overlay { top: auto; right: auto; left: var(--hud-gap); bottom: var(--hud-gap); max-width: calc(100% - 24px); }
+  .world-creature-overlay.is-open { bottom: 76px; }
+  .world-layer-overlay { max-width: calc(100% - 24px); }
+  .world-overlay .world-creature-panel { max-height: 38dvh; }
+  .world-workspace .tile-inspector { bottom: 58px; }
+}
+.world-workspace.replaying .world-map-panel { bottom:76px; }
+.world-workspace.replaying .tile-inspector { bottom:88px; }
+</style>
+
 <style>
+.main-scroll:has(> .world-hub > .world-workspace) {
+  position: relative;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
 .world-list-heading{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:24px}.world-list-heading h2{font-size:29px;letter-spacing:-.04em;margin-top:9px}.world-list-heading p{color:var(--muted);font-size:13px;margin-top:9px}.world-list-count{font:500 24px 'DM Mono',monospace;color:var(--cyan);border-bottom:1px solid rgba(89,217,230,.35);padding:0 2px 8px}.world-list-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.world-list-item{display:flex;align-items:center;gap:14px;min-height:92px;padding:17px 19px;border:1px solid var(--line);background:rgba(16,25,37,.78);color:#aebdcc;text-align:left}.world-list-item:hover,.world-list-item.selected{border-color:rgba(89,217,230,.55);background:rgba(31,65,78,.42);color:#e8fbff}.world-list-icon{width:32px;height:32px;display:grid;place-items:center;border:1px solid rgba(89,217,230,.25);background:rgba(89,217,230,.08)}.world-list-main{display:flex;flex:1;flex-direction:column;gap:5px}.world-list-main strong{font-size:13px}.world-list-main small,.world-list-main em{font:10px 'DM Mono',monospace;color:#6e8498;font-style:normal}.world-list-main em{color:var(--lime)}.world-workspace-header{display:flex;align-items:center;gap:24px;margin-bottom:18px}.world-back-btn{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 11px;border:1px solid var(--line);background:transparent;color:#9db0c0;font-size:11px}.world-back-btn:hover{border-color:var(--cyan);color:var(--cyan)}.world-workspace-title{flex:1}.world-workspace-title h2{font-size:24px;letter-spacing:-.03em;margin-top:5px}.world-pause{display:flex;align-items:center;gap:7px}.world-workspace{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px;min-height:calc(100vh - 205px)}.world-map-panel,.world-creature-panel{border:1px solid var(--line);background:rgba(14,23,35,.9)}.world-map-panel{display:flex;flex-direction:column;min-height:620px}.world-map-meta{height:45px;padding:0 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);font:10px 'DM Mono',monospace;color:#7890a5}.world-map-status{display:flex;align-items:center;gap:7px;color:#a4b6c4}.world-map-panel .world-canvas{height:auto;flex:1;min-height:0;background:#0b141d}.world-creature-panel{display:flex;flex-direction:column}.world-creature-heading{display:flex;align-items:flex-start;justify-content:space-between;padding:19px 18px 15px;border-bottom:1px solid var(--line)}.world-creature-heading h3{font-size:16px;margin-top:7px}.world-creature-empty{display:flex;flex:1;align-items:center;justify-content:center;flex-direction:column;gap:9px;padding:30px;text-align:center}.world-creature-empty strong{font-size:12px;color:#d5e2ec}.world-creature-empty small{max-width:190px;color:#71869a;font-size:10px;line-height:1.6}.world-creature-list{padding:0 14px}.world-creature-row{display:flex;align-items:center;gap:10px;padding:13px 4px;border-bottom:1px solid var(--line);color:#9fb0bf}.world-creature-row>span:nth-child(2){display:flex;flex:1;flex-direction:column;gap:4px}.world-creature-row strong{font-size:11px;color:#d7e3eb}.world-creature-row small{font:9px 'DM Mono',monospace;color:#71869a}.world-resource-line{display:flex;justify-content:space-between;padding:15px 18px;border-top:1px solid var(--line);font-size:10px;color:#7d91a4}.world-resource-line strong{font:11px 'DM Mono',monospace;color:var(--cyan)}@media(max-width:900px){.world-list-grid{grid-template-columns:1fr}.world-workspace{grid-template-columns:1fr}.world-creature-panel{min-height:260px}.world-workspace{min-height:0}}
 </style>
 

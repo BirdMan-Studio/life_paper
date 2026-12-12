@@ -69,7 +69,7 @@ impl AiContext {
         let payload = json!({
             "me": me,
             "world": {
-                "id": metadata.id, "name": metadata.name, "level_id": metadata.level_id,
+                "id": metadata.id, "name": metadata.name(), "level_id": metadata.level_id,
                 "mode": if metadata.is_tutorial() { "tutorial" } else if full_visibility { "simple" } else { "normal" },
                 "capabilities": { "full_map": full_visibility, "full_organisms": full_visibility }
             },
@@ -239,6 +239,7 @@ impl AiContext {
                 json!({"data": {"x": x, "y": y, "terrain": self.world.terrain_at(position),
                     "height": properties.height, "moisture": properties.moisture,
                     "nutrients": properties.nutrients, "temperature": properties.temperature,
+                    "nutrient_tier": properties.nutrient_tier(), "temperature_tier": properties.temperature_tier(),
                     "matter_mg": self.world.matter.at(&self.world, position)}})
             }
             "get_organisms" => {

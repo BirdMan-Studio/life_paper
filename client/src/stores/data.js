@@ -120,10 +120,10 @@ export function useDataStore() {
     worlds.value = worlds.value.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
   }
 
-  async function createLocal(name) {
+  async function createLocal(name, generation) {
     const mode = worldMode.value
     if (mode !== 'singleplayer') return
-    await createLocalWorld(mode, name)
+    await createLocalWorld(mode, name, undefined, undefined, generation)
     if (worldMode.value === mode) await loadWorlds()
   }
   async function openTutorial(tutorial) {
@@ -159,7 +159,11 @@ export function useDataStore() {
       if (!isCurrent()) return
       worlds.value = worlds.value.map(item => item.id === id ? { ...item, ...result.data } : item)
       await loadGround(id)
-    } catch (cause) { if (isCurrent()) error.value = cause.message }
+    } catch (cause) {
+      if (!isCurrent()) return
+      if (worldMode.value === 'singleplayer' || worldMode.value === 'tutorial') closeWorld()
+      error.value = cause.message
+    }
   }
   async function loadGround(id) {
     const requestGeneration = generation

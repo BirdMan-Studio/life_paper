@@ -39,7 +39,9 @@ pub fn routes() -> Router<AppState> {
             "/organism-models/{model_id}/entries",
             delete(delete_entry).patch(rename_entry),
         )
-        .layer(DefaultBodyLimit::max(crate::domain::organism::program_storage::MAX_ACCOUNT_STORAGE_BYTES as usize))
+        .layer(DefaultBodyLimit::max(
+            crate::domain::organism::program_storage::MAX_ACCOUNT_STORAGE_BYTES as usize,
+        ))
 }
 
 pub fn instance_routes() -> Router<GameState> {
@@ -60,7 +62,9 @@ pub fn instance_routes() -> Router<GameState> {
             "/worlds/{world_id}/organisms/{organism_id}/entries",
             delete(delete_entry).patch(rename_entry),
         )
-        .layer(DefaultBodyLimit::max(crate::domain::organism::program_storage::MAX_ACCOUNT_STORAGE_BYTES as usize))
+        .layer(DefaultBodyLimit::max(
+            crate::domain::organism::program_storage::MAX_ACCOUNT_STORAGE_BYTES as usize,
+        ))
 }
 
 #[derive(Serialize)]
@@ -202,9 +206,13 @@ async fn create_model(
     })?;
     let folder = state.organism_model_storage.join(model_id.to_string());
     super::storage_quota::check_upload(
-        &GameState::embedded(state.clone()), session.user_id,
-        folder.clone(), folder.clone(), None,
-    ).await?;
+        &GameState::embedded(state.clone()),
+        session.user_id,
+        folder.clone(),
+        folder.clone(),
+        None,
+    )
+    .await?;
     tokio::fs::create_dir(&folder).await.map_err(fs_error)?;
     let record = match state
         .organism_models
@@ -358,8 +366,13 @@ async fn upload_file(
     let _storage_guard = state.organism_model_storage_lock.lock().await;
     let (root, target) = program_path(&state, &ids, session.user_id, &query.path, false).await?;
     super::storage_quota::check_upload(
-        &state, session.user_id, root, target.clone(), Some(body.len() as u64),
-    ).await?;
+        &state,
+        session.user_id,
+        root,
+        target.clone(),
+        Some(body.len() as u64),
+    )
+    .await?;
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(fs_error)?;
     }
@@ -527,15 +540,18 @@ async fn program_path(
         })
         .await
         .map_err(|_| ApiError::Internal)??;
-        let root = state
-            .organism_instance_storage
+        let root = state.worlds.instance_dir(world_id, &state.organism_instance_storage)
             .join(organism_id.to_string());
         // Older instances receive an empty independent program, never the current model code.
         if !root.join("main.py").is_file() {
             super::storage_quota::check_upload(
-                state, user_id, root.clone(), root.join("main.py"),
+                state,
+                user_id,
+                root.clone(),
+                root.join("main.py"),
                 Some(include_bytes!("../../python/main.py").len() as u64),
-            ).await?;
+            )
+            .await?;
         }
         crate::domain::organism::program_storage::ensure_entry(&root).map_err(fs_error)?;
         root

@@ -1,3 +1,7 @@
 target
 .vscode
 client/src-tauri/binaries/
+
+# Ignore generated terrain previews, but keep the standalone viewer.
+/map_previews/*
+!/map_previews/index.html

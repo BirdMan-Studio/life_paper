@@ -116,7 +116,8 @@ function nameOf(id) {
         <g ref="drawing">
           <g v-for="part in parts" :key="part.id" :transform="part.transform" :data-component-id="part.id" class="preview-component" :class="{ selected: inspectedId === part.id }" tabindex="0" role="button" :aria-label="nameOf(part.id)" :aria-pressed="selectedId === part.id" @pointerenter="hoveredId = part.id" @pointerleave="hoveredId = null" @focus="focusedId = part.id" @blur="focusedId = null" @click="selectedId = part.id" @keydown.enter.prevent="selectedId = part.id" @keydown.space.prevent="selectedId = part.id">
             <title>{{ nameOf(part.id) }} · {{ part.id }}</title>
-            <path :d="part.d" :fill="part.fill" :stroke="part.stroke" :stroke-width="part.strokeWidth" class="preview-solid" />
+            <path :d="part.d" :fill="part.fill" :fill-opacity="part.fillOpacity" :stroke="part.stroke" :stroke-width="part.strokeWidth" class="preview-solid" />
+            <path v-for="(detail,i) in part.details" :key="i" :d="detail.d" :fill="detail.fill" :fill-opacity="detail.opacity" stroke="none" pointer-events="none" />
             <path :d="part.d" :fill="part.fill === 'none' ? 'none' : 'transparent'" stroke="transparent" stroke-width="10" vector-effect="non-scaling-stroke" :pointer-events="part.fill === 'none' ? 'stroke' : 'all'" />
           </g>
         </g>

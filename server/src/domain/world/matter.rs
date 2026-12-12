@@ -198,10 +198,11 @@ fn intersects_region(record: &MatterRecord, center: MapPosition, radius_px: u32)
 }
 
 pub fn grass_capacity_mg(properties: GroundProperties) -> f64 {
-    match properties.nutrients {
-        0..=20 => 2.0,
-        21..=80 => 5.0,
-        _ => 10.0,
+    use super::structure::NutrientTier;
+    match properties.nutrient_tier() {
+        NutrientTier::Poor => 2.0,
+        NutrientTier::Medium => 5.0,
+        NutrientTier::Rich => 10.0,
     }
 }
 

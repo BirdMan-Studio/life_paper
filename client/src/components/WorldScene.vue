@@ -1,18 +1,39 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as THREE from 'three'
 import { ZoomIn, ZoomOut, LocateFixed } from 'lucide-vue-next'
 import { useDataStore } from '../stores/data'
 import { organismRenderParts } from '../rendering/organism'
+import { advanceOrgans } from '../rendering/organMotion'
 import { createOrganismMesh } from '../rendering/organismThree'
 import { createTerrainMaterial } from '../rendering/terrainMaterial'
 import { createTerrainSampler } from '../rendering/terrain'
 
-const props = defineProps({ ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
+const props = defineProps({ running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
 const catalog = useDataStore().allComponents
 const emit = defineEmits(['tile-hover'])
 const host = ref(null)
+const hovered = ref(null)
+const tipAnchor = ref({})
+let cursor = null
+function clearHover() { cursor = null; hovered.value = null }
+const storage = computed(() => {
+  const item = hovered.value
+  if (!item) return null
+  let energy = 0, capacity = 0
+  const matter = new Map(), gas = new Map()
+  for (const state of Object.values(item.component_states || {})) {
+    energy += state.energy_mj ?? 0
+    capacity += state.properties?.energy_capacity_mj ?? 0
+    for (const [key, totals] of [["non_gas_contents_mg", matter], ["gas_contents_ul", gas]]) {
+      for (const [id, amount] of Object.entries(state.container?.[key] || {}))
+        if (amount > 0) totals.set(id, (totals.get(id) || 0) + amount)
+    }
+  }
+  return { energy, capacity, matter: [...matter], gas: [...gas] }
+})
 const zoomPercent = ref(100)
+const MIN_ZOOM = 0.01
 const scaleLabel = ref(50)
 const scaleWidth = ref(60)
 let changeZoom, resetView, resizeObserver
@@ -34,7 +55,7 @@ onMounted(() => {
     const halfHeight = DEFAULT_HALF_VIEW * Math.max(1, 1 / aspect)
     camera.left = -halfWidth; camera.right = halfWidth
     camera.top = halfHeight; camera.bottom = -halfHeight
-    camera.updateProjectionMatrix(); renderer.setSize(width, height); requestRender()
+    camera.updateProjectionMatrix(); requestRender()
   }
   window.addEventListener('resize', resize)
 
@@ -53,8 +74,6 @@ onMounted(() => {
         if (!node.material) return
         node.material.depthTest = false
         node.material.depthWrite = false
-        node.material.transparent = false
-        node.material.opacity = 1
         node.material.side = THREE.DoubleSide
       })
     })
@@ -67,11 +86,60 @@ onMounted(() => {
     requestRender()
   }, { immediate: true })
 
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2()
+  function pick() {
+    hovered.value = null
+    if (!cursor || !props.showOrganisms) return
+    const r = host.value.getBoundingClientRect()
+    const x = cursor.x - r.left, y = cursor.y - r.top
+    if (x < 0 || y < 0 || x > r.width || y > r.height) return
+    const leftHalf = x <= r.width / 2, topHalf = y <= r.height / 2
+    tipAnchor.value = {
+      [leftHalf ? "left" : "right"]: ((leftHalf ? x : r.width-x) + 12) + "px",
+      [topHalf ? "top" : "bottom"]: ((topHalf ? y : r.height-y) + 12) + "px",
+      maxWidth: Math.min(320, Math.max(x, r.width-x)-16) + "px"
+    }
+    ndc.set((cursor.x-r.left)/r.width*2-1, 1-(cursor.y-r.top)/r.height*2)
+    ray.setFromCamera(ndc, camera)
+    let node = ray.intersectObjects(organismGroup.children, true)[0]?.object
+    while (node && !node.userData.organism) node = node.parent
+    hovered.value = node?.userData.organism ?? null
+  }
+  const drawSize = new THREE.Vector2()
+  // Use the model layout in both live and replay views while drift is disabled.
+  const organDriftEnabled = false
+  let lastTime = 0
+  function updateInteriors(now) {
+    if (!organDriftEnabled || !props.showOrganisms) return false
+    const dt = props.running && lastTime ? Math.min(.05,(now-lastTime)/1000) : 0
+    let active = false
+    for (const creature of organismGroup.children) {
+      const a = -creature.rotation.z, c = Math.cos(a), s = Math.sin(a)
+      for (const body of creature.userData.hosts.values()) {
+        const x = creature.position.x + c*body.x - s*body.y
+        const y = creature.position.y - s*body.x - c*body.y
+        const radius = body.size.width_px/2
+        const half = Math.max(0,body.size.length_px/2-radius)
+        const angle = a + body.angle
+        if (Math.abs(x-camera.position.x) > camera.right/camera.zoom + radius + half*Math.abs(Math.cos(angle)) ||
+            Math.abs(y-camera.position.y) > camera.top/camera.zoom + radius + half*Math.abs(Math.sin(angle))) continue
+        active = true
+        advanceOrgans(body.organs,half,radius-1.5,dt)
+        const cos = Math.cos(body.angle), sin = Math.sin(body.angle)
+        for (const p of body.organs) {
+          const dx = body.x + cos*p.x - sin*p.y - p.originX
+          const dy = body.y + sin*p.x + cos*p.y - p.originY
+          for (const mesh of p.meshes) mesh.position.set(dx,dy,0)
+        }
+      }
+    }
+    return active && props.running
+  }
   function requestRender() {
     if (frame != null) return
-    frame = requestAnimationFrame(() => {
+    frame = requestAnimationFrame(now => {
       frame = null
-      zoomPercent.value = Math.round(camera.zoom * 100)
+      zoomPercent.value = camera.zoom * 100
       const unitsPerPixel = (camera.right - camera.left) / camera.zoom / Math.max(host.value.clientWidth, 1)
       const target = unitsPerPixel * 80
       const magnitude = 10 ** Math.floor(Math.log10(target))
@@ -79,7 +147,14 @@ onMounted(() => {
       scaleWidth.value = scaleLabel.value / unitsPerPixel
       map.position.set(camera.position.x, camera.position.y, 0)
       map.scale.set((camera.right - camera.left) / camera.zoom, (camera.top - camera.bottom) / camera.zoom, 1)
+      const { width, height } = host.value.getBoundingClientRect()
+      const current = renderer.getSize(drawSize)
+      if (current.x !== width || current.y !== height) renderer.setSize(width, height)
+      const animate = updateInteriors(now)
+      lastTime = animate ? now : 0
       renderer.render(scene, camera)
+      if (cursor) pick()
+      if (animate) requestRender()
     })
   }
   resize()
@@ -87,7 +162,7 @@ onMounted(() => {
   resizeObserver.observe(host.value)
 
   let dragging = false; let startX = 0; let startY = 0; let startCameraX = 0; let startCameraY = 0
-  pointerDown = event => { dragging = true; startX = event.clientX; startY = event.clientY; startCameraX = camera.position.x; startCameraY = camera.position.y; host.value.setPointerCapture(event.pointerId) }
+  pointerDown = event => { clearHover(); dragging = true; startX = event.clientX; startY = event.clientY; startCameraX = camera.position.x; startCameraY = camera.position.y; host.value.setPointerCapture(event.pointerId) }
   pointerHover = event => { const rect = host.value.getBoundingClientRect(); const worldX = camera.position.x + (event.clientX - rect.left - rect.width / 2) * (camera.right - camera.left) / camera.zoom / rect.width; const worldY = camera.position.y - (event.clientY - rect.top - rect.height / 2) * (camera.top - camera.bottom) / camera.zoom / rect.height; const x = Math.floor(worldX); const y = Math.floor(-worldY); const info = terrainAt?.(x, y); if (info) emit('tile-hover', { x, y, ...info }) }
   pointerMove = event => {
     if (dragging) {
@@ -98,6 +173,7 @@ onMounted(() => {
       camera.position.y = startCameraY + (event.clientY - startY) * scaleY
       requestRender()
     }
+    if (!dragging && event.pointerType !== "touch") { cursor = { x:event.clientX, y:event.clientY }; pick() }
     pointerHover(event)
   }
   pointerUp = () => { dragging = false }
@@ -111,20 +187,40 @@ onMounted(() => {
     emit('tile-hover', null)
     requestRender()
   }
-  changeZoom = factor => { camera.zoom = Math.min(16, Math.max(.25, camera.zoom * factor)); camera.updateProjectionMatrix(); requestRender() }
+  changeZoom = factor => { camera.zoom = Math.min(16, Math.max(MIN_ZOOM, camera.zoom * factor)); camera.updateProjectionMatrix(); requestRender() }
   resetView = () => { camera.zoom = 1; camera.updateProjectionMatrix(); centerOnPosition(homePosition) }
   wheel = event => { event.preventDefault(); changeZoom(event.deltaY < 0 ? 1.12 : .89) }
   host.value.addEventListener('pointerdown', pointerDown); host.value.addEventListener('pointermove', pointerMove); host.value.addEventListener('pointerup', pointerUp); host.value.addEventListener('pointercancel', pointerUp); host.value.addEventListener('wheel', wheel, { passive: false })
+  watch(() => props.running, () => { lastTime = 0; requestRender() })
   watch([() => props.showOrganisms, () => props.showMatter], () => { applyLayerVisibility(); requestRender() }, { immediate: true })
+  // Keep meshes and their local motion through position and storage polling.
+  const creatures = new Map()
   watch([() => props.organisms, catalog], ([list]) => {
-    organismGroup.traverse(node => { node.geometry?.dispose(); node.material?.dispose() }); organismGroup.clear()
     const definitions = new Map(catalog.value.map(definition => [definition.id, definition]))
+    const catalogKey = JSON.stringify(catalog.value)
+    const live = new Set()
     for (const item of list) {
-      const creature = createOrganismMesh(organismRenderParts(item.composition || item.model?.composition || {}, definitions))
+      const key = item.id ?? item
+      const composition = item.composition || item.model?.composition || {}
+      const signature = JSON.stringify(composition)
+      const cached = creatures.get(key)
+      let creature = cached?.mesh
+      if (!cached || cached.signature !== signature || cached.catalogKey !== catalogKey) {
+        creature = createOrganismMesh(organismRenderParts(composition, definitions))
+        creatures.set(key, { mesh: creature, signature, catalogKey })
+      }
+      live.add(creature)
       creature.position.set(item.position?.x ?? item.x ?? 0, -(item.position?.y ?? item.y ?? 0), 0)
       creature.rotation.z = -(item.rotation_mdeg || 0) * Math.PI / 180000
-      organismGroup.add(creature)
+      creature.userData.organism = item
+      if (!creature.parent) organismGroup.add(creature)
     }
+    for (const mesh of [...organismGroup.children]) {
+      if (live.has(mesh)) continue
+      organismGroup.remove(mesh)
+      mesh.traverse(node => { node.geometry?.dispose(); node.material?.dispose() })
+    }
+    for (const [key,entry] of creatures) if (!live.has(entry.mesh)) creatures.delete(key)
     applyLayerVisibility()
     requestRender()
   }, { deep: true, immediate: true })
@@ -134,26 +230,39 @@ onBeforeUnmount(() => { cancelAnimationFrame(frame); resizeObserver?.disconnect(
 </script>
 
 <template>
-  <div ref="host" class="world-canvas">
-    <div class="map-navigation" @pointerdown.stop @pointermove.stop @wheel.stop.prevent>
+  <div ref="host" class="world-canvas" @pointerleave="clearHover">
+    <aside v-if="storage" class="storage-tip" :style="tipAnchor" role="tooltip">
+      <strong>{{ hovered.name || hovered.model?.name || "生物" }}</strong>
+      <div>能量：{{ storage.energy }}<template v-if="storage.capacity"> / {{ storage.capacity }}</template> mJ</div>
+      <div>物质：<span v-if="!storage.matter.length">空</span><span v-for="[id,n] in storage.matter" :key="id">{{ id }} {{ n.toLocaleString() }} mg </span></div>
+      <div>气体：<span v-if="!storage.gas.length">空</span><span v-for="[id,n] in storage.gas" :key="id">{{ id }} {{ n.toLocaleString() }} µL </span></div>
+    </aside>
+    <div class="map-controls">
+    <div class="map-scale" :style="{ width: `${scaleWidth}px` }"><span>{{ scaleLabel }} px</span></div>
+    <div class="map-navigation" @pointerenter="clearHover" @pointerdown.stop @pointermove.stop @wheel.stop.prevent>
       <button type="button" title="放大" aria-label="放大" :disabled="zoomPercent >= 1600" @click="changeZoom(1.4)"><ZoomIn :size="18" /></button>
-      <span class="map-zoom">{{ zoomPercent }}%</span>
-      <button type="button" title="缩小" aria-label="缩小" :disabled="zoomPercent <= 25" @click="changeZoom(1 / 1.4)"><ZoomOut :size="18" /></button>
+      <span class="map-zoom">{{ zoomPercent > 1 ? Math.max(2, Math.round(zoomPercent)) : 1 }}%</span>
+      <button type="button" title="缩小" aria-label="缩小" :disabled="zoomPercent <= MIN_ZOOM * 100" @click="changeZoom(1 / 1.4)"><ZoomOut :size="18" /></button>
       <button type="button" title="回到初始视野" aria-label="回到初始视野" @click="resetView()"><LocateFixed :size="18" /></button>
+      <slot name="controls" />
     </div>
-    <div class="map-scale" @pointerdown.stop :style="{ width: `${scaleWidth}px` }"><span>{{ scaleLabel }} px</span></div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .world-canvas { position: relative; overflow: hidden; }
 .world-canvas :deep(canvas) { display: block; }
-.map-navigation { position: absolute; top: 12px; right: 12px; z-index: 2; display: flex; align-items: center; padding: 3px; gap: 2px; background: #fffffff0; border: 1px solid #cbd3cb; border-radius: 6px; box-shadow: 0 2px 8px #152b1920; cursor: default; }
+.storage-tip { position:absolute; width:max-content; z-index:5; pointer-events:none; max-width:min(320px,90%); padding:10px 14px; color:#dcebf4; background:#101d2af2; border:1px solid #476374; border-radius:6px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.storage-tip strong { color:#85e2db; }
+.map-controls { position: absolute; right: 12px; bottom: 12px; z-index: 2; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; }
+.map-navigation { display: flex; align-items: center; padding: 3px; gap: 2px; background: rgba(11, 20, 31, .82); color: #e0edf6; border: 1px solid #ffffff26; border-radius: 8px; backdrop-filter: blur(10px); box-shadow: 0 2px 8px #0004; cursor: default; pointer-events: auto; }
 .map-navigation button { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #344939; cursor: pointer; }
-.map-navigation button:hover { background: #e3ebe4; }
+.map-navigation button, .map-zoom { color: #e0edf6 !important; }
+.map-navigation button:hover { background: #ffffff20; }
 .map-navigation button:disabled { opacity: .35; cursor: default; }
 .map-navigation button:focus-visible { outline: 2px solid #3c7364; outline-offset: -2px; }
 .map-zoom { width: 44px; text-align: center; font: 11px monospace; color: #435449; }
-.map-scale { position: absolute; right: 16px; bottom: 16px; z-index: 2; height: 7px; border: solid #fff; border-width: 0 1px 2px; filter: drop-shadow(0 1px 1px #233629); pointer-events: none; }
+.map-scale { position: relative; margin-right: 4px; height: 7px; border: solid #fff; border-width: 0 1px 2px; filter: drop-shadow(0 1px 1px #233629); }
 .map-scale span { position: absolute; bottom: 6px; right: 0; white-space: nowrap; color: white; font: 11px monospace; }
 </style>

@@ -84,7 +84,7 @@ pub async fn user_roots(state: &GameState, user_id: i64) -> Result<Vec<PathBuf>,
                 .values()
                 .filter(|item| item.owner_user_id == user_id)
             {
-                roots.insert(storage.join(organism.id.to_string()));
+                roots.insert(worlds.instance_dir(world.id, &storage).join(organism.id.to_string()));
             }
         }
         Ok(roots.into_iter().collect())
