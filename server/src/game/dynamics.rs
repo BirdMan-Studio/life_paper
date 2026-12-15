@@ -197,6 +197,18 @@ pub fn place(organism: &mut OrganismInstance, world: &World, terrains: &TerrainR
     false
 }
 
+fn preview_charge(budget: u64, cost: u64) -> (u64, f64) {
+    let paid = budget.min(cost);
+    (
+        paid,
+        if cost == 0 {
+            1.0
+        } else {
+            paid as f64 / cost as f64
+        },
+    )
+}
+
 fn spend(organism: &mut OrganismInstance, mut cost: u64) -> u64 {
     let requested = cost;
     if let Some(root) = organism.composition.root_body {
@@ -272,6 +284,11 @@ fn execute_with_matter(
         .iter()
         .map(|command| (command.component_id, command.clone()))
         .collect();
+    // Only successful exchanges consume the remaining variable-energy budget.
+    let mut budget = organism
+        .component_states
+        .values()
+        .fold(0u64, |sum, state| sum.saturating_add(state.energy_mj));
     for command in commands.into_values() {
         let exchange_source = crate::domain::world::MatterSource {
             organism_id: organism.id,
@@ -344,19 +361,24 @@ fn execute_with_matter(
                     .values()
                     .fold(0u64, |a, b| a.saturating_add(*b));
                 let free = target.container.gas_capacity_ul.saturating_sub(used);
-                let volume = volume.min(free as f64 / 1000.0);
-                if volume <= 0.0 {
+                let volume_ul = (volume * 1000.0).min(free as f64);
+                if volume_ul <= 0.0 {
                     continue;
                 }
-                let cost = (f64::from(spec.max_variable_energy_mj) * volume / 5.0).ceil() as u64;
-                let paid = spend(organism, cost);
-                let fraction = if cost == 0 {
-                    1.0
-                } else {
-                    paid as f64 / cost as f64
-                };
-                let total_ul = (volume * fraction * 1000.0).floor() as u64;
-                let oxygen_ul = total_ul * 21 / 100;
+                let cost =
+                    (f64::from(spec.max_variable_energy_mj) * volume_ul / 5000.0).ceil() as u64;
+                let (paid, fraction) = preview_charge(budget, cost);
+                let total_ul = ((volume_ul * fraction).floor() as u64).min(free);
+                if total_ul == 0 {
+                    continue;
+                }
+                let intake_state = organism
+                    .component_states
+                    .get_mut(&command.component_id)
+                    .unwrap();
+                let numerator = total_ul * 21 + u64::from(intake_state.oxygen_remainder % 100);
+                intake_state.oxygen_remainder = (numerator % 100) as u8;
+                let oxygen_ul = numerator / 100;
                 matter.record_gas_exchange(
                     MapPosition {
                         x: intake.x.floor() as i32,
@@ -378,11 +400,15 @@ fn execute_with_matter(
                 );
                 let container = &mut organism.component_states.get_mut(&host).unwrap().container;
                 for (id, amount) in [("oxygen", oxygen_ul), ("nitrogen", total_ul - oxygen_ul)] {
+                    if amount == 0 {
+                        continue;
+                    }
                     *container
                         .gas_contents_ul
                         .entry(crate::domain::element::ElementId::new(id).unwrap())
                         .or_default() += amount;
                 }
+                budget -= spend(organism, paid);
                 continue;
             }
             ComponentAction::AbsorbMatter { rate_mg_per_tick } => {
@@ -412,10 +438,6 @@ fn execute_with_matter(
                 };
                 let used: f64 = target.container.non_gas_contents_mg.values().sum();
                 let free = (target.container.non_gas_capacity_mg as f64 - used).max(0.0);
-                let Ok(area) = matter.area(world, position, 5) else {
-                    continue;
-                };
-                let available: f64 = area.total_mg.values().sum();
                 let quantum =
                     f64::from(spec.max_rate_mg_per_tick) / f64::from(spec.subdivisions.max(1));
                 if quantum <= 0.0 {
@@ -424,26 +446,39 @@ fn execute_with_matter(
                 let rate = (rate_mg_per_tick / quantum).floor() * quantum * efficiency;
                 // Initial nutrient particles use an explicit game density of 1.5 g/mL.
                 let rate = rate * spec.throughput_fraction(rate, rate / 1500.0).unwrap_or(0.0);
-                let rate = rate.min(free).min(available);
+                let rate = rate.min(free);
                 if rate <= 0.0 {
                     continue;
                 }
-                let cost = spec
-                    .energy_cost(rate)
-                    .saturating_sub(u64::from(spec.base_energy_mj));
-                let paid = spend(organism, cost);
-                let fraction = if cost == 0 {
-                    1.0
-                } else {
-                    paid as f64 / cost as f64
+                let mut charge = 0;
+                let Ok(absorbed) = matter.absorb_with_limit(
+                    world,
+                    position,
+                    5,
+                    Some(exchange_source),
+                    |available| {
+                        let rate = rate.min(available);
+                        if rate <= 0.0 {
+                            return 0.0;
+                        }
+                        let cost = spec
+                            .energy_cost(rate)
+                            .saturating_sub(u64::from(spec.base_energy_mj));
+                        let (paid, fraction) = preview_charge(budget, cost);
+                        charge = paid;
+                        rate * fraction
+                    },
+                ) else {
+                    continue;
                 };
-                let absorbed = matter
-                    .absorb(world, position, 5, rate * fraction, Some(exchange_source))
-                    .expect("validated absorption");
+                if !absorbed.values().any(|&amount| amount > 0.0) {
+                    continue;
+                }
                 let target = &mut organism.component_states.get_mut(&host).unwrap().container;
                 for (id, amount) in absorbed {
                     *target.non_gas_contents_mg.entry(id).or_default() += amount;
                 }
+                budget -= spend(organism, charge);
                 continue;
             }
         };
@@ -512,15 +547,23 @@ fn execute_with_matter(
         if !available.is_finite() || available <= 0.0 {
             continue;
         }
-        let rate = rate.min(available);
-        let volume = rate / density;
-        let rate = rate
-            * if is_gas {
-                spec.gas_throughput_fraction(rate, volume)
-            } else {
-                spec.throughput_fraction(rate, volume)
-            }
-            .unwrap_or(0.0);
+        // Keep the volume cap and stock in µL; never recover them from rounded mass.
+        let (rate, candidate_ul) = if is_gas {
+            let limit_ul = spec
+                .max_gas_rate_ml_per_tick
+                .or(spec.max_rate_ml_per_tick)
+                .map_or(gas_ul, |ml| gas_ul.min(u64::from(ml) * 1000));
+            let ul = (rate * 1000.0 / density).min(limit_ul as f64);
+            (rate.min(ul / 1000.0 * density), ul)
+        } else {
+            let rate = rate.min(available);
+            (
+                rate * spec
+                    .throughput_fraction(rate, rate / density)
+                    .unwrap_or(0.0),
+                0.0,
+            )
+        };
         if rate <= 0.0 {
             continue;
         }
@@ -534,17 +577,17 @@ fn execute_with_matter(
             + angle_deg.round().to_radians();
         let r = local_position(part, organism) - center.coords;
         let outlet = pose(organism) * Point::from(local_position(part, organism));
-        let paid = spend(organism, cost);
-        // Energy is allocated deterministically in component UUID order.
-        let fraction = if cost == 0 {
-            1.0
-        } else {
-            paid as f64 / cost as f64
-        };
+        let (paid, fraction) = preview_charge(budget, cost);
         let mut actual_mass = rate * efficiency * fraction;
-        let source = &mut organism.component_states.get_mut(&host).unwrap().container;
+        if actual_mass <= 0.0 {
+            continue;
+        }
         if is_gas {
-            let used_ul = (actual_mass / density * 1000.0).floor().min(gas_ul as f64) as u64;
+            let source = &mut organism.component_states.get_mut(&host).unwrap().container;
+            let used_ul = ((candidate_ul * efficiency * fraction).floor() as u64).min(gas_ul);
+            if used_ul == 0 {
+                continue;
+            }
             actual_mass = used_ul as f64 / 1000.0 * density;
             if used_ul == gas_ul {
                 source.gas_contents_ul.remove(&id);
@@ -561,12 +604,6 @@ fn execute_with_matter(
                 [(id, used_ul)].into(),
             );
         } else {
-            let remaining = (available - actual_mass).max(0.0);
-            if remaining == 0.0 {
-                source.non_gas_contents_mg.remove(&id);
-            } else {
-                source.non_gas_contents_mg.insert(id.clone(), remaining);
-            }
             if actual_mass > 0.0 {
                 let rotation = pose(organism).rotation;
                 let direction = rotation * vector![angle.cos(), angle.sin()];
@@ -579,16 +616,27 @@ fn execute_with_matter(
                             + vector![-offset.y, offset.x] * motion.angular_velocity;
                     }
                 }
-                matter
+                if matter
                     .eject(
                         [outlet.x, outlet.y],
                         [velocity.x, velocity.y],
-                        [(id, actual_mass)].into(),
+                        [(id.clone(), actual_mass)].into(),
                         exchange_source,
                     )
-                    .expect("finite jet mass");
+                    .is_err()
+                {
+                    continue;
+                }
+                let source = &mut organism.component_states.get_mut(&host).unwrap().container;
+                let remaining = (available - actual_mass).max(0.0);
+                if remaining == 0.0 {
+                    source.non_gas_contents_mg.remove(&id);
+                } else {
+                    source.non_gas_contents_mg.insert(id, remaining);
+                }
             }
         }
+        budget -= spend(organism, paid);
         if !in_place {
             let force = -vector![angle.cos(), angle.sin()] * actual_mass * THRUST_PER_MG;
             drive.force += force;
@@ -908,6 +956,35 @@ mod tests {
     }
 
     #[test]
+    fn gas_jet_empties_seven_microlitres_without_rounding_loss() {
+        let (world, terrains) = flat("grassland");
+        let mut organism = creature(10);
+        let root = organism.composition.root_body.unwrap();
+        let oxygen = crate::domain::element::ElementId::new("oxygen").unwrap();
+        organism
+            .component_states
+            .get_mut(&root)
+            .unwrap()
+            .container
+            .gas_contents_ul
+            .insert(oxygen.clone(), 7);
+        organism.ai.pending_commands[0].action = ComponentAction::JetInPlace {
+            material: "oxygen".into(),
+            rate_mg_per_tick: 31.0,
+        };
+        let center = geometry(&organism).unwrap().mass.local_com;
+        let mut matter = crate::domain::world::WorldMatter::default();
+        execute_with_matter(&mut organism, center, &world, &terrains, &mut matter);
+        assert!(
+            !organism.component_states[&root]
+                .container
+                .gas_contents_ul
+                .contains_key(&oxygen)
+        );
+        assert_eq!(matter.records[0].gas_added_ul[&oxygen], 7);
+    }
+
+    #[test]
     fn in_place_discharge_has_no_thrust_or_material_velocity_even_when_moving() {
         let (world, terrains) = flat("grassland");
         for material in ["water", "oxygen"] {
@@ -1022,7 +1099,7 @@ mod tests {
         let drive = execute_with_matter(&mut organism, center, &world, &terrains, &mut matter);
         assert!(matter.ejecta.is_empty());
         let remaining = organism.component_states[&root].container.gas_contents_ul[&oxygen];
-        assert!((7999..=8001).contains(&remaining));
+        assert_eq!(remaining, 8000);
         assert!(
             (drive.force.norm() - (10000 - remaining) as f64 / 1000.0 * 1.429 * THRUST_PER_MG)
                 .abs()
@@ -1030,6 +1107,19 @@ mod tests {
         );
         assert_eq!(matter.records.len(), 1);
         assert_eq!(matter.records[0].gas_added_ul[&oxygen], 10000 - remaining);
+        let mut partial = organism.clone();
+        partial
+            .component_states
+            .get_mut(&root)
+            .unwrap()
+            .container
+            .gas_contents_ul
+            .insert(oxygen.clone(), 2024);
+        execute(&mut partial, center, &world, &terrains);
+        assert_eq!(
+            partial.component_states[&root].container.gas_contents_ul[&oxygen],
+            24
+        );
         assert!(matter.records[0].added_mg.is_empty());
         assert_eq!(matter.records[0].expires_at_tick, Some(matter.tick));
         assert_eq!(
@@ -1161,13 +1251,24 @@ mod tests {
                 .sum::<u64>(),
             4500
         );
-        organism
-            .component_states
-            .get_mut(&root)
-            .unwrap()
-            .container
-            .gas_capacity_ul = 4600;
-        execute(&mut organism, center, &world, &terrains);
+        for step in 1..=100 {
+            organism
+                .component_states
+                .get_mut(&root)
+                .unwrap()
+                .container
+                .gas_capacity_ul = 4500 + step;
+            execute(&mut organism, center, &world, &terrains);
+            if step == 3 {
+                assert_eq!(organism.component_states[&organ].oxygen_remainder, 63);
+                organism = serde_json::from_slice(&serde_json::to_vec(&organism).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(
+            organism.component_states[&root].container.gas_contents_ul
+                [&crate::domain::element::ElementId::new("oxygen").unwrap()],
+            966
+        );
         assert_eq!(
             organism.component_states[&root]
                 .container
@@ -1179,6 +1280,42 @@ mod tests {
         let energy = organism.component_states[&root].energy_mj;
         execute(&mut organism, center, &world, &terrains);
         assert_eq!(organism.component_states[&root].energy_mj, energy - 3);
+        // A damaged intake moves less than 1 µL: only the base cost applies.
+        let mut damaged = organism.clone();
+        let intake = damaged.component_states.get_mut(&organ).unwrap();
+        intake.properties.max_durability = 10000;
+        intake.durability = 1;
+        damaged
+            .component_states
+            .get_mut(&root)
+            .unwrap()
+            .container
+            .gas_capacity_ul = 20000;
+        let before = damaged.component_states[&root].clone();
+        let mut log = world.matter.clone();
+        execute_with_matter(&mut damaged, center, &world, &terrains, &mut log);
+        assert_eq!(
+            damaged.component_states[&root].energy_mj,
+            before.energy_mj - 3
+        );
+        assert_eq!(damaged.component_states[&root].container, before.container);
+        assert!(log.records.is_empty());
+        let mut almost_full = organism.clone();
+        almost_full
+            .component_states
+            .get_mut(&root)
+            .unwrap()
+            .container
+            .gas_capacity_ul = 5601;
+        execute(&mut almost_full, center, &world, &terrains);
+        assert_eq!(
+            almost_full.component_states[&root]
+                .container
+                .gas_contents_ul
+                .values()
+                .sum::<u64>(),
+            5601
+        );
         organism
             .component_states
             .get_mut(&root)

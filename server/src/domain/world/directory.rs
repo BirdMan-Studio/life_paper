@@ -83,7 +83,7 @@ struct DirectoryState {
 pub struct WorldDirectory {
     terrains: Arc<TerrainRegistry>,
     recorder: Option<crate::game::replay::Recorder>,
-    // Fields drop in declaration order: drain the recorder before releasing the lease.
+    // Stop the replay cleaner before releasing the storage lease.
     _storage_lease: Option<fs::File>,
     storage_dir: Option<PathBuf>,
     state: Mutex<DirectoryState>,
@@ -157,6 +157,8 @@ impl WorldDirectory {
             if snapshot.id != id {
                 return Err(WorldDirectoryError::Storage(std::io::Error::other("world folder ID mismatch")));
             }
+            crate::game::replay::recover(&entry.path().join("replay"), id)
+                .map_err(WorldDirectoryError::Storage)?;
             let is_tutorial = snapshot.is_tutorial || snapshot.level_id == "tutorial";
             let instance = Arc::new(WorldInstance {
                 id: snapshot.id,
@@ -345,7 +347,7 @@ impl WorldDirectory {
                 .retain(|_, id| *id != world_id);
         }
         if let Some(path) = self.world_dir(world_id) {
-            let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+            let _guard = self.recorder.as_ref().map(|r| r.write_guard(world_id));
             if let Err(error) = fs::remove_dir_all(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -402,7 +404,7 @@ impl WorldDirectory {
         };
         let mut runtime = world.world.lock().expect("world runtime lock poisoned");
         if let Some(path) = self.world_dir(world_id) {
-            let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+            let _guard = self.recorder.as_ref().map(|r| r.write_guard(world_id));
             match fs::remove_dir_all(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -471,6 +473,10 @@ impl WorldDirectory {
             Some(current) => Ok(Arc::clone(current)),
             None => self.load_snapshot(world_id).map(Arc::new),
         }
+    }
+
+    pub fn history_guard(&self, id: Uuid) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        self.recorder.as_ref().map(|recorder|recorder.read_guard(id))
     }
 
     pub fn read_replay(
@@ -635,11 +641,20 @@ impl WorldDirectory {
         updated.matter = matter;
         updated.tick = updated.tick.saturating_add(1);
         crate::tutorial::observe_tick(snapshot, &mut updated);
-        self.save_snapshot(&world, &updated)?;
-        let updated = Arc::new(updated);
-        if let Some(recorder) = &self.recorder {
-            recorder.enqueue(world_id, updated.clone());
+        let _replay_guard = self.recorder.as_ref().map(|r|r.write_guard(world_id));
+        if let Some(storage) = &self.storage_dir {
+            updated.matter.stage_active(&storage.join(world_id.to_string()).join("matter"))
+                .map_err(WorldDirectoryError::Storage)?;
+            crate::game::replay::stage(storage, world_id, &updated)
+                .map_err(WorldDirectoryError::Storage)?;
+            updated.matter.finish_frame();
         }
+        self.save_snapshot(&world, &updated)?;
+        if let Some(storage) = &self.storage_dir {
+            crate::game::replay::publish_frame(storage, world_id);
+        }
+        updated.matter.retire_replaced(&snapshot.matter);
+        let updated = Arc::new(updated);
         *runtime = Some(updated);
         Ok(true)
     }
@@ -684,7 +699,7 @@ impl WorldDirectory {
             world.pause();
             *runtime = None;
             if let Some(path) = self.world_dir(world_id) {
-                let _guard = self.recorder.as_ref().map(|r| r.deletion_guard(world_id));
+                let _guard = self.recorder.as_ref().map(|r| r.write_guard(world_id));
                 if let Err(error) = fs::remove_dir_all(path)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
@@ -800,7 +815,10 @@ impl WorldDirectory {
         let Some(path) = self.snapshot_path(world.id) else {
             return Ok(());
         };
-        fs::create_dir_all(path.parent().unwrap().join("organisms")).map_err(WorldDirectoryError::Storage)?;
+        let root = path.parent().unwrap();
+        for subdir in ["organisms", "matter/active"] {
+            fs::create_dir_all(root.join(subdir)).map_err(WorldDirectoryError::Storage)?;
+        }
         let snapshot = PersistedWorld {
             id: world.id,
             owner_user_id: world.owner_user_id,
@@ -809,12 +827,19 @@ impl WorldDirectory {
             level_id: world.level_id.clone(),
             is_tutorial: world.is_tutorial,
             status: WorldStatus::Paused,
-            world: runtime.clone(),
+            world: runtime,
         };
         let data =
             serde_json::to_vec_pretty(&snapshot).map_err(WorldDirectoryError::Serialization)?;
         let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let result = fs::write(&temporary, data).and_then(|_| fs::rename(&temporary, &path));
+        let result = (|| {
+            use std::io::Write;
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &path)
+        })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
@@ -825,10 +850,12 @@ impl WorldDirectory {
         let path = self
             .snapshot_path(world_id)
             .ok_or(WorldDirectoryError::SnapshotUnavailable)?;
-        let data = fs::read(path).map_err(WorldDirectoryError::Storage)?;
+        let data = fs::read(&path).map_err(WorldDirectoryError::Storage)?;
         let snapshot: PersistedWorld =
             serde_json::from_slice(&data).map_err(WorldDirectoryError::Serialization)?;
         let mut world = super::generator::upgrade_normal_world(snapshot.world, &self.terrains);
+        world.matter.restore_history(&path.parent().unwrap().join("matter"))
+            .map_err(WorldDirectoryError::Storage)?;
         for organism in world.organisms.values_mut() {
             organism.composition.id = organism.id;
             organism.composition.program_id =
@@ -839,7 +866,7 @@ impl WorldDirectory {
 }
 
 #[derive(Deserialize, Serialize)]
-struct PersistedWorld {
+struct PersistedWorld<T = World> {
     id: Uuid,
     owner_user_id: i64,
     kind: WorldKind,
@@ -849,7 +876,7 @@ struct PersistedWorld {
     #[serde(default)]
     is_tutorial: bool,
     status: WorldStatus,
-    world: World,
+    world: T,
 }
 
 #[derive(Debug)]
@@ -919,6 +946,26 @@ mod tests {
         drop(owner);
         drop(open("singleplayer").unwrap());
         drop(other);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn world_snapshots_create_and_restore_matter_directories() {
+        let root = std::env::temp_dir().join(format!("life-matter-{}", Uuid::new_v4()));
+        let terrains = Arc::new(create_default_terrain_registry().unwrap());
+        let directory = WorldDirectory::new_with_storage(terrains, &root).unwrap();
+        let world = directory.create_player_world(7, "matter", "basic").unwrap();
+        let dir = directory.world_dir(world.id).unwrap();
+        assert!(dir.join("world.json").is_file());
+        assert!(dir.join("organisms").is_dir());
+        for subdir in ["matter/active"] {
+            assert!(dir.join(subdir).is_dir());
+            fs::remove_dir(dir.join(subdir)).unwrap();
+        }
+        let runtime = directory.load_snapshot(world.id).unwrap();
+        directory.save_snapshot(&world, &runtime).unwrap();
+        assert!(!dir.join("matter/history").exists());
+        assert!(dir.join("matter/active").is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1302,8 +1349,16 @@ mod tests {
         assert!(directory.commit_tick(world.id, &before, vec![]).unwrap());
         let after = world.world().unwrap();
         assert_eq!(after.matter.tick, 1);
-        assert_eq!(after.matter.records.len(), 2);
-        assert!(after.matter.records.iter().all(|record| {
+        let records:Vec<_>=after.matter.history(0,10).unwrap().records.into_iter().map(|u|u.record).collect();
+        assert_eq!(records.len(), 2);
+        let frame = directory.read_replay(world.id, 7, 1, None).unwrap();
+        assert_eq!(frame["matter"]["events"].as_array().unwrap().len(),2);
+        assert_eq!(frame["matter_base"].as_array().unwrap().len(),2);
+        assert!(!directory.world_dir(world.id).unwrap().join("matter/history").exists());
+        let first_page = after.matter.history(0,1).unwrap();
+        assert!(first_page.has_more);
+        assert_eq!(after.matter.history(first_page.cursor,1).unwrap().records[0].sequence,2);
+        assert!(records.iter().all(|record| {
             let source = record.source.as_ref().unwrap();
             after.organisms.contains_key(&source.organism_id)
                 && source.component_id == organ
@@ -1320,14 +1375,12 @@ mod tests {
                 .abs()
                 < 1e-9
         );
-        let removed: f64 = after
-            .matter
-            .records
+        let removed: f64 = records
             .iter()
             .flat_map(|r| r.absorbed_mg.values())
             .sum();
         assert!((removed - 100.0).abs() < 1e-9);
-        let record = &after.matter.records[0];
+        let record = &records[0];
         let initial_mass: f64 = before
             .matter
             .area(&before, record.center, record.radius_px)

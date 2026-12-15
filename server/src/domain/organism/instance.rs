@@ -27,6 +27,9 @@ pub struct InitialContainerContents {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ComponentState {
+    /// Fractional oxygen carried by this intake, in hundredths of a microlitre.
+    #[serde(default)]
+    pub oxygen_remainder: u8,
     pub properties: ComponentProperties,
     pub durability: u32,
     pub energy_mj: u64,
@@ -152,6 +155,7 @@ impl OrganismInstance {
                 (
                     *id,
                     ComponentState {
+                        oxygen_remainder: 0,
                         durability: properties.max_durability,
                         energy_mj: properties.energy_capacity_mj,
                         container: ContainerState {

@@ -1,20 +1,22 @@
 # 世界录像 V2（当前实现）
 
-服务端在世界存档成功后记录已提交的 tick，仅供观察回放。没有磁盘目录时跳过。每个世界的录像存放在该世界目录下的 `replay/`。旧结构的存档、实例与录像不加载、不自动迁移，详见[存档迁移](deployment.md#存档迁移)。
+下一阶段：[回放传输与缓存设计（待实现）](replay-cache.md)。
 
-存档成功后，模拟线程只尝试将共享快照放入容量为 16 帧的队列。后台线程按入队顺序序列化、写盘和更新索引。队列满时跳过新帧并记录警告，不等待磁盘。正常释放世界目录时排空队列。
+服务端将生物状态与物质事件统一写入同一个 tick 的回放帧。无磁盘目录时跳过。旧物质日志保留只读兼容，不再追加。
 
-按入队时的 UTC 时间滚动保留最近 24 小时。启动时和运行期间约每分钟清理一次，包括暂停的世界。清理先推进可回放的首帧，再删除整段过期的文件及不再使用的已跟踪定义。跨越截止时间的分段保留到整段过期；全部过期时只移除录像目录，不删除世界存档。
+持久化世界在提交锁内写入活跃桶，再同步追加帧并刷盘，生成 pending.json。世界快照替换成功后将待发布索引替换为 manifest.json。若中断，按 world.json 中的已提交 tick 决定是否发布挂起索引。失败的未提交尾部在重试时截去。录像写入失败会阻止本 tick 提交，后台线程只负责清理。
+
+按写帧时的 UTC 时间滚动保留最近 24 小时。启动时和运行期间约每分钟清理一次，包括暂停的世界。清理先推进可回放的首帧，再删除整段过期的文件及不再使用的已跟踪定义。跨越截止时间的分段保留到整段过期；全部过期时只移除录像目录，不删除世界存档。
 
 目录：`data/worlds/<world_id>/replay/`，目前 recording_id 与 world_id 相同。
 
-- `manifest.json`：版本、两个 ID、实际首末 tick、每段 100 tick、当前段已提交长度 committed_bytes。只读到该长度；录像写入失败不阻塞后续模拟，首末之间可能缺帧。
+- `manifest.json`：版本、两个 ID、实际首末 tick、每段 100 tick、当前段已提交长度 committed_bytes。只读到该长度。event_end 按分段起始 tick 索引该段末物质事件游标，供分页跳过旧段。
 - `definitions/<sha256>.json`：按内容共享的不可变定义。scene_ref 引用默认地形、覆盖层、生成配置、出生点和教程定义；model_ref 引用组件布局、连接、根躯体、组件固定属性和结构版本。定义改变时写新文件，旧引用仍有效。
 - `segments/<起始tick>-<结束tick>.jsonl`：按数字范围命名，如 1-100.jsonl、101-200.jsonl。每行一个完整的动态状态；忽略未以换行结束的残行。按实际 tick 寻址，不按行号推断。
-- 每帧含 schema_version、world_id、tick、dt_ms、committed_at、scene_ref、organisms、matter、tutorial。生物按实例 UUID 索引，保留模型引用和模型 ID、归属、名称、位置、朝向、运动、各组件耐久、能量与容器。汤层保留 tick、惰性记录和喷射云，活跃索引重建。教程仅保留 fired_events、completed、saw_ejecta。
+- 每帧含 schema_version、world_id、tick、dt_ms、committed_at、scene_ref、organisms、matter、tutorial。生物按实例 UUID 索引，保留模型引用和模型 ID、归属、名称、位置、朝向、运动、各组件耐久、能量与容器。matter 含 tick、after、cursor、events 和 ejecta。新段首帧（含升级或中断后首次写入）有该 tick 结束后的静态物质基线 matter_base；还原时只应用基线之后的事件，不重复应用首帧。教程仅保留 fired_events、completed、saw_ejecta。
 - 读取一帧及其定义即可展示对应动态状态，不需要重跑 AI。程序、私有记忆、命令队列和日志不进入新录像。地形和物质计算仍依赖兼容的游戏规则。此格式不用于恢复模拟。
 - 回放接口可附加 `?count=12` 按升序批量读取（限制 1～24 帧，止于最新帧）。批次返回 `first、last、frames、scenes、models`，地形和模型按哈希共享，缺帧保留对应位置。播放器剩余 6 帧时预取下一批。省略 count 仍返回单帧。
-- 世界内点击“录像回放”打开 V2 播放器。GET /api/v1/worlds/{world_id}/replay/{tick} 按世界归属鉴权，0 表示最新帧，范围内缺帧返回 first、last、tick 和 missing: true。播放器提示“没有该帧”，保留当前画面，时间轴正常推进；无录像返回 data: null。客户端展示历史地形和本人所属生物，尚未绘制历史汤层。录像与世界存档分别写入，无跨文件事务或缺帧补写保证。
+- 世界内点击“录像回放”打开 V2 播放器。GET /api/v1/worlds/{world_id}/replay/{tick} 按世界归属鉴权，0 表示最新帧，范围内缺帧返回 first、last、tick 和 missing: true。播放器提示“没有该帧”，保留当前画面，时间轴正常推进；无录像返回 data: null。客户端展示历史地形和本人所属生物，尚未绘制历史汤层。旧版缺帧不自动补写。
 
 ---
 

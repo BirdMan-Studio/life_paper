@@ -1,3 +1,4 @@
+use crate::domain::world::MatterRecord;
 use crate::domain::{MapPosition, World, organism::ContainerState, world::WorldMatter};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,11 @@ struct ReplayFrame<'a> {
     committed_at: DateTime<Utc>,
     scene_ref: String,
     organisms: BTreeMap<Uuid, VisualOrganism<'a>>,
+    #[serde(serialize_with = "WorldMatter::serialize_frame")]
     matter: &'a WorldMatter,
+    // End-of-tick keyframe for independent segment playback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matter_base: Option<Vec<&'a MatterRecord>>,
     tutorial: Option<Progress<'a>>,
 }
 
@@ -65,12 +70,18 @@ struct ReplayManifest {
     // Only this prefix of the current segment is published.
     committed_bytes: u64,
     #[serde(default)]
+    event_end: BTreeMap<u64, u64>,
+    #[serde(default)]
     definition_last_tick: BTreeMap<String, u64>,
 }
 
 fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, data)
+    fs::File::create_new(&tmp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        })
         .and_then(|_| fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
@@ -103,15 +114,9 @@ use std::{
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 const SWEEP: Duration = Duration::from_secs(60);
-struct Job {
-    id: Uuid,
-    snapshot: Arc<World>,
-    at: DateTime<Utc>,
-}
-
 // Bounded lock stripes: readers can share a world, while a sweep, append
 // or world deletion must wait until its readers have loaded all definitions.
 struct ReplayLocks([RwLock<()>; 64]);
@@ -123,39 +128,25 @@ impl ReplayLocks {
 }
 
 pub struct Recorder {
-    tx: Option<SyncSender<Job>>,
+    tx: Option<SyncSender<()>>,
     worker: Option<thread::JoinHandle<()>>,
     disk: Arc<ReplayLocks>,
 }
 
 impl Recorder {
     pub fn start(storage: PathBuf) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Job>(16);
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
         let disk = Arc::new(ReplayLocks(std::array::from_fn(|_| RwLock::new(()))));
         let guard = disk.clone();
         let worker = thread::Builder::new()
-            .name("replay-writer".into())
+            .name("replay-cleanup".into())
             .spawn(move || {
-                let mut next = Instant::now();
                 loop {
-                    if Instant::now() >= next {
-                        if let Err(error) = sweep(&storage, &guard) {
-                            tracing::warn!(%error,"replay sweep failed");
-                        }
-                        next = Instant::now() + SWEEP;
+                    if let Err(error) = sweep(&storage, &guard) {
+                        tracing::warn!(%error,"replay sweep failed");
                     }
-                    match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                        Ok(Job { id, snapshot, at }) => {
-                            let _lock = guard.for_world(id).write().unwrap();
-                            // A queued snapshot must never resurrect a deleted world.
-                            if storage.join(id.to_string()).join("world.json").is_file()
-                                && let Err(error) = record_at(&storage, id, &snapshot, at)
-                            {
-                                tracing::warn!(%error,%id,tick=snapshot.tick,"replay write failed");
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                    if !matches!(rx.recv_timeout(SWEEP), Err(RecvTimeoutError::Timeout)) {
+                        break;
                     }
                 }
             })?;
@@ -165,20 +156,10 @@ impl Recorder {
             disk,
         })
     }
-    pub fn enqueue(&self, id: Uuid, snapshot: Arc<World>) {
-        let tick = snapshot.tick;
-        if let Err(error) = self.tx.as_ref().unwrap().try_send(Job {
-            id,
-            snapshot,
-            at: Utc::now(),
-        }) {
-            tracing::warn!(%error,%id,tick,"skipping replay frame");
-        }
-    }
     pub fn read_guard(&self, id: Uuid) -> std::sync::RwLockReadGuard<'_, ()> {
         self.disk.for_world(id).read().unwrap()
     }
-    pub fn deletion_guard(&self, id: Uuid) -> std::sync::RwLockWriteGuard<'_, ()> {
+    pub fn write_guard(&self, id: Uuid) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.disk.for_world(id).write().unwrap()
     }
 }
@@ -203,6 +184,10 @@ fn sweep(storage: &Path, disk: &ReplayLocks) -> io::Result<()> {
         };
         let root = recording_path(storage, id);
         let _lock = disk.for_world(id).write().unwrap();
+        if let Err(error) = recover(&root, id) {
+            tracing::warn!(%id,%error,"pending replay recovery failed");
+            continue;
+        }
         if root.join("manifest.json").is_file()
             && let Err(error) = expire(&root, id, cutoff)
         {
@@ -280,6 +265,9 @@ fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
     };
     if first != index.first_tick {
         index.first_tick = first;
+        index
+            .event_end
+            .retain(|start, _| start.saturating_add(SEGMENT_TICKS - 1) >= first);
         let mut obsolete = Vec::new();
         index.definition_last_tick.retain(|hash, last| {
             if *last >= first {
@@ -305,7 +293,62 @@ fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
 pub fn record(storage_dir: &Path, world_id: Uuid, world: &World) -> io::Result<()> {
     record_at(storage_dir, world_id, world, Utc::now())
 }
+#[cfg(test)]
 fn record_at(
+    storage_dir: &Path,
+    world_id: Uuid,
+    world: &World,
+    at: DateTime<Utc>,
+) -> io::Result<()> {
+    stage_at(storage_dir, world_id, world, at)?;
+    finish(&recording_path(storage_dir, world_id))
+}
+
+fn finish(root: &Path) -> io::Result<()> {
+    fs::rename(root.join("pending.json"), root.join("manifest.json"))
+}
+
+// The snapshot rename commits both the active state and the staged frame.
+// A crash either leaves an invisible suffix or a manifest ready to publish.
+pub(crate) fn recover(root: &Path, id: Uuid) -> io::Result<()> {
+    let pending = root.join("pending.json");
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    let index: ReplayManifest = serde_json::from_slice(&fs::read(&pending)?)?;
+    if index.world_id != id {
+        return Err(io::Error::other("pending world mismatch"));
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        world: Tick,
+    }
+    #[derive(Deserialize)]
+    struct Tick {
+        tick: u64,
+    }
+    let saved: Header =
+        serde_json::from_slice(&fs::read(root.parent().unwrap().join("world.json"))?)?;
+    if saved.world.tick == index.last_tick {
+        finish(root)
+    } else if saved.world.tick < index.last_tick {
+        fs::remove_file(pending)
+    } else {
+        Err(io::Error::other("stale pending recording"))
+    }
+}
+
+pub(crate) fn stage(storage: &Path, id: Uuid, world: &World) -> io::Result<()> {
+    recover(&recording_path(storage, id), id)?;
+    stage_at(storage, id, world, Utc::now())
+}
+pub(crate) fn publish_frame(storage: &Path, id: Uuid) {
+    if let Err(error) = finish(&recording_path(storage, id)) {
+        tracing::error!(%error,%id,"committed replay pending recovery");
+    }
+}
+
+fn stage_at(
     storage_dir: &Path,
     world_id: Uuid,
     world: &World,
@@ -332,6 +375,7 @@ fn record_at(
             last_tick: 0,
             segment_ticks: SEGMENT_TICKS,
             committed_bytes: 0,
+            event_end: BTreeMap::new(),
         },
         Err(e) => return Err(e),
     };
@@ -342,7 +386,7 @@ fn record_at(
         return Err(io::Error::other("incompatible replay manifest"));
     }
     if tick == manifest.last_tick {
-        return Ok(());
+        return publish(&root.join("pending.json"), &serde_json::to_vec(&manifest)?);
     }
     if tick < manifest.last_tick {
         return Err(io::Error::other("replay tick moved backwards"));
@@ -410,6 +454,14 @@ fn record_at(
         scene_ref,
         organisms,
         matter: &world.matter,
+        matter_base: if (tick - 1) % SEGMENT_TICKS == 0
+            || manifest.last_tick + 1 != tick
+            || manifest.event_end.is_empty()
+        {
+            world.matter.replay_base()
+        } else {
+            None
+        },
         tutorial: world.tutorial.as_ref().map(|t| Progress {
             fired_events: &t.fired_events,
             completed: t.completed,
@@ -447,7 +499,13 @@ fn record_at(
     }
     manifest.last_tick = tick;
     manifest.committed_bytes = offset + line.len() as u64;
-    publish(&index, &serde_json::to_vec_pretty(&manifest)?)
+    manifest
+        .event_end
+        .insert(start, world.matter.event_cursor());
+    publish(
+        &root.join("pending.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )
 }
 
 #[cfg(test)]
@@ -467,6 +525,81 @@ mod tests {
         assert!(locks.for_world(id).try_write().is_err());
         drop(second);
         assert!(locks.for_world(id).try_write().is_ok());
+    }
+
+    #[test]
+    fn unified_events_follow_frame_commit_recovery_and_retention() {
+        let base = std::env::temp_dir().join(format!("unified-replay-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = base.join(id.to_string());
+        let root = recording_path(&base, id);
+        let mut w = generate_basic_world(&create_default_terrain_registry().unwrap()).unwrap();
+        let cutoff = Utc::now();
+        let save = |tick: u64| {
+            fs::write(
+                dir.join("world.json"),
+                json!({"world":{"tick":tick}}).to_string(),
+            )
+            .unwrap()
+        };
+        for tick in 99..=101 {
+            w.tick = tick;
+            w.matter.tick = tick;
+            w.matter
+                .deposit(
+                    MapPosition::default(),
+                    1,
+                    [(ElementId::new("water").unwrap(), 1.0)].into(),
+                    None,
+                )
+                .unwrap();
+            w.matter.stage_active(&dir.join("matter")).unwrap();
+            if tick == 99 {
+                save(98);
+                stage_at(&base, id, &w, cutoff).unwrap();
+                recover(&root, id).unwrap();
+                assert!(playback(&base, id, 7, 99).unwrap().is_null());
+            }
+            stage_at(
+                &base,
+                id,
+                &w,
+                cutoff + chrono::Duration::seconds(tick as i64 - 100),
+            )
+            .unwrap();
+            save(tick);
+            recover(&root, id).unwrap();
+            w.matter.finish_frame();
+        }
+        assert!(!dir.join("matter/history").exists());
+        assert_eq!(w.matter.history(0, 10).unwrap().records.len(), 3);
+        assert_eq!(
+            playback(&base, id, 7, 101).unwrap()["matter_base"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        expire(&root, id, cutoff).unwrap();
+        let page = w.matter.history(0, 1).unwrap();
+        assert_eq!(
+            (page.records[0].sequence, page.cursor, page.has_more),
+            (2, 2, true)
+        );
+        assert_eq!(w.matter.history(2, 10).unwrap().records[0].sequence, 3);
+        expire(&root, id, cutoff + chrono::Duration::seconds(5)).unwrap();
+        let page = w.matter.history(0, 10).unwrap();
+        assert!(page.records.is_empty() && !page.has_more);
+        assert_eq!(page.cursor, 3);
+        assert_eq!(
+            w.matter
+                .sync(MapPosition::default(), 1, None)
+                .unwrap()
+                .records
+                .len(),
+            3
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -490,10 +623,11 @@ mod tests {
         let writer = Recorder::start(base.clone()).unwrap();
         for tick in 101..104 {
             w.tick = tick;
-            writer.enqueue(id, Arc::new(w.clone()));
+            let _guard = writer.write_guard(id);
+            record(&base, id, &w).unwrap();
         }
         let deleted = Uuid::new_v4();
-        writer.enqueue(deleted, Arc::new(w));
+
         drop(writer);
         assert!(!base.join(deleted.to_string()).exists());
         assert_eq!(playback(&base, id, 7, 0).unwrap()["tick"], 103);
@@ -608,6 +742,75 @@ mod tests {
         assert_eq!(playback(&base, id, 8, 100).unwrap()["organisms"], json!([]));
         fs::remove_dir_all(base).unwrap();
     }
+}
+
+// Skip entire segments using their final global event cursor. Only committed,
+// retained frames participate, even if an expired prefix still exists on disk.
+pub(crate) fn matter_events(
+    root: &Path,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> io::Result<Vec<MatterRecord>> {
+    use std::io::{BufRead, BufReader, Read};
+    #[derive(Deserialize)]
+    struct Row {
+        tick: u64,
+        matter: Option<Events>,
+    }
+    #[derive(Deserialize)]
+    struct Events {
+        #[serde(default)]
+        events: Vec<MatterRecord>,
+    }
+    let mut out = Vec::new();
+    let manifest = match fs::read(root.join("manifest.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        result => result?,
+    };
+    let index: ReplayManifest = serde_json::from_slice(&manifest)?;
+    if index.schema_version != VERSION || index.segment_ticks != SEGMENT_TICKS {
+        return Err(io::Error::other("invalid replay index"));
+    }
+    let mut last = after;
+    for (&start, &end_seq) in &index.event_end {
+        let end = start.saturating_add(SEGMENT_TICKS - 1);
+        if end_seq <= last || end < index.first_tick {
+            continue;
+        }
+        let bytes = if end >= index.last_tick {
+            index.committed_bytes
+        } else {
+            u64::MAX
+        };
+        let file = fs::File::open(root.join("segments").join(format!("{start}-{end}.jsonl")))?;
+        for line in BufReader::new(file.take(bytes)).lines() {
+            let row: Row = serde_json::from_str(&line?)?;
+            if row.tick < index.first_tick || row.tick > index.last_tick {
+                continue;
+            }
+            if let Some(matter) = row.matter {
+                for event in matter.events {
+                    let seq = event.original_sequence;
+                    if seq <= after {
+                        continue;
+                    }
+                    if seq > through {
+                        return Ok(out);
+                    }
+                    if seq <= last || seq > end_seq {
+                        return Err(io::Error::other("invalid replay event order"));
+                    }
+                    last = seq;
+                    out.push(event);
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 // Keep the original single-frame response for existing clients.
@@ -732,7 +935,7 @@ pub fn playback_batch(
                 o["id"] = json!(key);
                 organisms.push(o.take());
             }
-            frames[(tick - target) as usize] = json!({"tick":tick,"dt_ms":frame["dt_ms"],"scene":frame["scene_ref"],"organisms":organisms,"tutorial":frame["tutorial"]});
+            frames[(tick - target) as usize] = json!({"tick":tick,"dt_ms":frame["dt_ms"],"scene":frame["scene_ref"],"organisms":organisms,"tutorial":frame["tutorial"],"matter":frame["matter"],"matter_base":frame["matter_base"]});
             if tick == stop {
                 break;
             }

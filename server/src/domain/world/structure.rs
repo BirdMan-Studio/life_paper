@@ -473,7 +473,7 @@ pub struct World {
     pub tick: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tutorial: Option<crate::tutorial::TutorialRuntime>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::WorldMatter::serialize_snapshot")]
     pub matter: super::WorldMatter,
     #[serde(default)]
     pub ai_full_visibility: bool,

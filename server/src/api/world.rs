@@ -222,10 +222,11 @@ async fn get_matter_history(
             .worlds
             .read_world(world_id, session.user_id)
             .map_err(map_world_error)?;
-        world
-            .matter
-            .history(query.after, query.limit)
-            .map_err(|message| ApiError::BadRequest(message.into()))
+        let _guard = state.worlds.history_guard(world_id);
+        world.matter.history(query.after, query.limit).map_err(|message| match message {
+            "matter history unavailable" => ApiError::Internal,
+            _ => ApiError::BadRequest(message.into()),
+        })
     })
     .await
     .map_err(|_| ApiError::Internal)??;
