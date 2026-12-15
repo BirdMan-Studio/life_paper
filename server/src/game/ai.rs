@@ -108,6 +108,19 @@ impl AiContext {
         }
         let error =
             |code: &str, message: &str| json!({"error": {"code": code, "message": message}});
+        if params["method"] == "react" {
+            let mut action = params.clone();
+            let id = action.as_object_mut().and_then(|m| m.remove("component_id"))
+                .and_then(|v| serde_json::from_value::<uuid::Uuid>(v).ok())
+                .ok_or_else(|| error("BAD_REQUEST", "invalid component"))?;
+            let state = self.organism.component_states.get(&id)
+                .ok_or_else(|| error("FORBIDDEN", "unknown component"))?;
+            let action = serde_json::from_value(action)
+                .map_err(|_| error("BAD_REQUEST", "invalid reaction arguments"))?;
+            super::reaction::plan(state, &action)
+                .map_err(|msg| error("BAD_REQUEST", msg))?;
+            return Ok(ComponentCommand { component_id: id, action });
+        }
         let request: Request = serde_json::from_value(params.clone())
             .map_err(|_| error("BAD_REQUEST", "invalid component command parameters"))?;
         let part = self
@@ -1011,6 +1024,25 @@ mod tests {
         assert!(b.report.ok, "{:?}", b.report);
         assert_ne!(a.report.metrics.worker_pid, b.report.metrics.worker_pid);
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn python_reaction_validates_mass_and_records_fraction() {
+        let f = Fixture::with_components(true, false, &["reaction_structure_1"]);
+        let code = r#"def main(game):
+    part = next(p for p in game.me.components.values() if p.component == 'reaction_structure_1')
+    try:
+        part.react({'water': 18}, {'oxygen': 16})
+        raise AssertionError('accepted unbalanced recipe')
+    except ValueError:
+        pass
+    assert part.react({'monosaccharide':30, 'oxygen':32}, {'water':18, 'carbon_dioxide':44}, 0.5) == 0.5
+"#;
+        let output = f.execute(code, 5000, 256).await;
+        assert!(output.report.ok, "{:?}", output.report);
+        assert_eq!(output.report.commands.len(), 1);
+        assert!(matches!(output.report.commands[0].action,
+            crate::domain::organism_component::ComponentAction::React { fraction: 0.5, .. }));
     }
 
     #[tokio::test]

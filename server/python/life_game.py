@@ -40,6 +40,21 @@ class Component(ReadOnly):
         super().__init__(values)
         object.__setattr__(self, "_query", query)
 
+    def react(self, inputs, outputs, fraction=1.0):
+        """Mass ratios in mg, including gases. Return requested budget share."""
+        for side in (inputs, outputs):
+            if not isinstance(side, dict) or not side or any(
+                not isinstance(k, str) or type(v) not in (int, float)
+                or not math.isfinite(v) or v <= 0 for k, v in side.items()
+            ):
+                raise ValueError("expected positive finite masses by material ID")
+        if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+            raise ValueError("fraction must be between 0 and 1")
+        return self._query("component_command", {
+            "component_id": self.id, "method": "react", "inputs": inputs,
+            "outputs": outputs, "fraction": fraction,
+        })["action"]["fraction"]
+
     def _control(self, method, rate, **params):
         rate_key = "rate_ml_per_tick" if method == "absorb_air" else "rate_mg_per_tick"
         if type(rate) not in (int, float) or not math.isfinite(rate):

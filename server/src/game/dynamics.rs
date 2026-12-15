@@ -284,6 +284,11 @@ fn execute_with_matter(
         .iter()
         .map(|command| (command.component_id, command.clone()))
         .collect();
+    for command in commands.values() {
+        if matches!(command.action, ComponentAction::React { .. }) {
+            super::reaction::settle(organism, command);
+        }
+    }
     // Only successful exchanges consume the remaining variable-energy budget.
     let mut budget = organism
         .component_states
@@ -306,6 +311,7 @@ fn execute_with_matter(
         let builtin = builtin_component_api(part.component.as_str());
         let api = state.properties.api.as_ref().unwrap_or(&builtin);
         let (rate_mg_per_tick, material, angle_deg, in_place) = match command.action {
+            ComponentAction::React { .. } => continue,
             ComponentAction::JetInPlace {
                 material,
                 rate_mg_per_tick,
@@ -360,7 +366,8 @@ fn execute_with_matter(
                     .gas_contents_ul
                     .values()
                     .fold(0u64, |a, b| a.saturating_add(*b));
-                let free = target.container.gas_capacity_ul.saturating_sub(used);
+                let free = target.container.gas_capacity_ul.saturating_sub(used)
+                    .saturating_sub(target.reaction_gas_fraction.values().sum::<f64>().ceil() as u64);
                 let volume_ul = (volume * 1000.0).min(free as f64);
                 if volume_ul <= 0.0 {
                     continue;

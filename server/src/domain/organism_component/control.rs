@@ -114,6 +114,11 @@ pub struct ComponentCommand {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComponentAction {
+    React {
+        inputs: std::collections::BTreeMap<String, f64>,
+        outputs: std::collections::BTreeMap<String, f64>,
+        fraction: f64,
+    },
     JetInPlace {
         material: String,
         rate_mg_per_tick: f64,
@@ -136,6 +141,11 @@ impl<'de> Deserialize<'de> for ComponentAction {
         #[derive(Deserialize)]
         #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
         enum SavedAction {
+            React {
+                inputs: std::collections::BTreeMap<String, f64>,
+                outputs: std::collections::BTreeMap<String, f64>,
+                fraction: f64,
+            },
             JetInPlace {
                 material: String,
                 rate_mg_per_tick: f64,
@@ -155,6 +165,15 @@ impl<'de> Deserialize<'de> for ComponentAction {
             },
         }
         Ok(match SavedAction::deserialize(deserializer)? {
+            SavedAction::React {
+                inputs,
+                outputs,
+                fraction,
+            } => Self::React {
+                inputs,
+                outputs,
+                fraction,
+            },
             SavedAction::JetInPlace {
                 material,
                 rate_mg_per_tick,

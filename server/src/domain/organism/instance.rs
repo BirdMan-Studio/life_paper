@@ -30,6 +30,10 @@ pub struct ComponentState {
     /// Fractional oxygen carried by this intake, in hundredths of a microlitre.
     #[serde(default)]
     pub oxygen_remainder: u8,
+    #[serde(default)]
+    pub reaction_energy_fraction: f64,
+    #[serde(default)]
+    pub reaction_gas_fraction: BTreeMap<ElementId, f64>,
     pub properties: ComponentProperties,
     pub durability: u32,
     pub energy_mj: u64,
@@ -156,6 +160,8 @@ impl OrganismInstance {
                     *id,
                     ComponentState {
                         oxygen_remainder: 0,
+                        reaction_energy_fraction: 0.0,
+                        reaction_gas_fraction: BTreeMap::new(),
                         durability: properties.max_durability,
                         energy_mj: properties.energy_capacity_mj,
                         container: ContainerState {
