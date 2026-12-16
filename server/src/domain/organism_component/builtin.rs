@@ -189,6 +189,21 @@ pub fn create_default_component_registry() -> Result<ComponentRegistry, Componen
             },
         )?;
     }
+    let base = registry.get("small_body_1").unwrap().properties.clone();
+    for (id, name, external, internal) in [
+        ("external_body_1", "外展型躯体 I", 6, 3),
+        ("internal_body_1", "内拓型躯体 I", 4, 5),
+    ] {
+        registry.register(
+            id, name, ComponentCategory::Body,
+            ComponentSlots::new()
+                .with(ComponentCategory::ExternalOrgan, external)
+                .with(ComponentCategory::InternalOrgan, internal),
+            None,
+        )?;
+        registry.set_properties(id, base.clone())?;
+    }
+    registry.apply_tree();
     Ok(registry)
 }
 
@@ -221,7 +236,14 @@ mod tests {
     #[test]
     fn registers_builtin_components_and_connection_slots() {
         let registry = create_default_component_registry().unwrap();
-        assert_eq!(registry.len(), 9);
+        assert_eq!(registry.len(), 11);
+        assert_eq!(registry.iter().filter(|c| c.unlock.default_unlocked).count(), 9);
+        for id in ["external_body_1", "internal_body_1"] {
+            let body = registry.get(id).unwrap();
+            assert!(!body.unlock.default_unlocked);
+            assert_eq!(body.slots.total(), 9);
+            assert_eq!(body.unlock.methods.len(), 2);
+        }
 
         let photosensor = registry.get("photosensor_organ_1").unwrap();
         assert!(photosensor.unlock.default_unlocked);

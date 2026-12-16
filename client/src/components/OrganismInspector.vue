@@ -23,13 +23,7 @@ const definition = computed(() => definitions.value.get(selected.value?.componen
 const state = computed(() => props.organism.component_states?.[inspectedId.value])
 const componentName = computed(() => definition.value?.name || selected.value?.component || selected.value?.component_id || t('models.inspector'))
 const unavailable = computed(() => components.value.length - parts.value.length)
-const fields = [
-  ['max_durability', 'maxDurability', ''], ['damage_weight', 'damageWeight', ''],
-  ['repair_weight', 'repairWeight', ''], ['mass_mg', 'mass', 'mg'],
-  ['energy_capacity_mj', 'energyCapacity', 'mJ'], ['non_gas_capacity_mg', 'matterCapacity', 'mg'],
-  ['gas_capacity_ul', 'gasCapacity', 'µL'], ['reaction_min_mj_per_tick', 'reactionMin', 'mJ/tick'],
-  ['reaction_max_mj_per_tick', 'reactionMax', 'mJ/tick'], ['sensor_slots', 'sensorSlots', ''],
-]
+import { propertyRows } from './propertyRows.js'
 const info = computed(() => {
   const part = selected.value
   if (!part) return ''
@@ -41,8 +35,6 @@ const info = computed(() => {
   const hasEnergy = properties.energy_capacity_mj > 0 || state.value?.energy_mj > 0
   const hasMatter = (container?.non_gas_capacity_mg ?? properties.non_gas_capacity_mg) > 0 || hasContents('non_gas_contents_mg')
   const hasGas = (container?.gas_capacity_ul ?? properties.gas_capacity_ul) > 0 || hasContents('gas_contents_ul')
-  const hasReaction = properties.reaction_min_mj_per_tick !== 0 && properties.reaction_min_mj_per_tick != null
-    || properties.reaction_max_mj_per_tick !== 0 && properties.reaction_max_mj_per_tick != null
   const lines = [
     `UUID: ${part.id}`,
     `${t('inspector.name')}: ${componentName.value}`,
@@ -60,11 +52,8 @@ const info = computed(() => {
     lines.push(`${t('inspector.durability')}: ${state.value.durability}${properties.max_durability != null ? ` / ${properties.max_durability}` : ''}`)
     if (hasEnergy && state.value.energy_mj != null) lines.push(`${t('inspector.energy')}: ${state.value.energy_mj} mJ`)
   }
-  for (const [key, label, unit] of fields) {
-    if (state.value?.container && ['non_gas_capacity_mg', 'gas_capacity_ul'].includes(key)) continue
-    if (key.startsWith('reaction_') && !hasReaction) continue
-    if (!['max_durability', 'damage_weight', 'repair_weight'].includes(key) && !key.startsWith('reaction_') && !(properties[key] > 0)) continue
-    if (properties[key] != null) lines.push(`${t(`inspector.${label}`)}: ${key === 'damage_weight' && properties[key] === 4294967295 ? '∞' : properties[key]}${unit ? ` ${unit}` : ''}`)
+  for (const row of propertyRows(properties, !!container)) {
+    lines.push(`${t(row.label)}: ${row.value}`)
   }
   if (container) {
     if (hasMatter && container.non_gas_capacity_mg != null) lines.push(`${t('inspector.matterCapacity')}: ${container.non_gas_capacity_mg} mg`)

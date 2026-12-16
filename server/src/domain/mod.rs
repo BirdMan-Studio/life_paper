@@ -20,7 +20,7 @@ pub use organism::{
 pub use organism_component::{
     ComponentCategory, ComponentDefinition, ComponentId, ComponentRegistrationError,
     ComponentRegistry, ComponentSlots, ComponentUnlockMethod, ComponentUnlockRule,
-    create_default_component_registry,
+    create_default_component_registry, TECH_TREE,
 };
 pub use terrain::{
     TerrainDefinition, TerrainId, TerrainRegistrationError, TerrainRegistry, TerrainVisual,

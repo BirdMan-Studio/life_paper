@@ -39,7 +39,7 @@ function serverChanged() { session.clearLocalSession(); data.reset(); selectedMo
 function openModel(model) { selectedModel.value = model; route.value = 'model-detail' }
 async function modelDeleted() { await data.load(); selectedModel.value = null; route.value = 'models'; saveNotice(t('notice.modelDeleted')) }
 async function modelCreated() { await data.load(); route.value = 'models'; saveNotice(t('models.createdNotice')) }
-async function unlockComponent(id) { try { await data.unlockComponent(id); saveNotice(t('notice.componentUnlocked')) } catch (error) { saveNotice(error.message, 'error') } }
+async function unlockPack(id, paid) { try { await data.unlockPack(id, paid); saveNotice(t('notice.componentUnlocked')) } catch (error) { saveNotice(error.message, 'error') } }
 function expireSession() { session.clearLocalSession(); data.reset(); selectedModel.value = null; route.value = 'world'; saveNotice(t('notice.sessionExpired'), 'error') }
 onMounted(async () => {
   window.addEventListener('life-paper:unauthorized', expireSession)
@@ -53,7 +53,7 @@ onBeforeUnmount(() => window.removeEventListener('life-paper:unauthorized', expi
   <LoginView v-if="!isReady" :loading="session.loading.value" @login="login" @register="register" @server-changed="serverChanged" />
   <AppShell v-else :route="route" :compact="compact" :profile="session.profile.value" :wallet="data.wallet.value" :label="currentLabel" @navigate="route = $event" @toggle="compact = !compact" @logout="logout">
     <WorldView v-if="route === 'world'" :worlds="data.worlds.value" :tutorials="data.tutorials.value" :world-mode="data.worldMode.value" :world-ready="!!data.ground.value" :game-servers="data.gameServers.value" :active-world="data.activeWorld.value" :ground="data.ground.value" :wallet="data.wallet.value" :models="data.models.value" :loading="data.worldsLoading.value" :create-local-world="data.createLocal" :open-tutorial="data.openTutorial" @select-mode="data.selectWorldMode" @select-world="data.selectWorld" @close-world="data.closeWorld" @refresh-worlds="data.loadWorlds" @toggle-world="toggleWorld" @notify="saveNotice" />
-    <CreaturesView v-else-if="route === 'creatures'" :components="data.unlockedComponents.value" :locked="data.lockedComponents.value" :models="data.models.value" :loading="data.loading.value" :unlock-action="unlockComponent" />
+    <CreaturesView :wallet="data.wallet.value" v-else-if="route === 'creatures'" :components="data.allComponents.value" :tree="data.techTree.value" :loading="data.loading.value" :unlock-action="unlockPack" />
     <ModelsView v-else-if="route === 'models'" :models="data.models.value" :components="data.unlockedComponents.value" :loading="data.loading.value" @open="openModel" @create="route = 'model-builder'" />
     <ModelBuilderView v-else-if="route === 'model-builder'" :components="data.unlockedComponents.value" @back="route = 'models'" @created="modelCreated" @notify="saveNotice" />
     <ModelDetailView v-else-if="route === 'model-detail' && selectedModel" :model="selectedModel" @back="route = 'models'" @deleted="modelDeleted" />

@@ -115,6 +115,10 @@ impl ComponentRegistry {
         Ok(())
     }
 
+    pub(super) fn set_unlock(&mut self, id: &str, rule: ComponentUnlockRule) {
+        self.definitions.get_mut(id).expect("unknown tech tree component").unlock = rule;
+    }
+
     pub fn len(&self) -> usize {
         self.definitions.len()
     }

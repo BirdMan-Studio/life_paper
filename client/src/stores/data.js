@@ -13,6 +13,7 @@ const ground = ref(null)
 const models = ref([])
 const components = ref([])
 const allComponents = ref([])
+const techTree = ref([])
 const loading = ref(false)
 const error = ref('')
 let generation = 0
@@ -33,9 +34,10 @@ export function useDataStore() {
   async function load() {
     const requestGeneration = ++generation
     loading.value = true; error.value = ''
-    const results = await Promise.allSettled([playerApi.data(), modelApi.list(), componentApi.unlocked(), componentApi.all()])
+    const results = await Promise.allSettled([playerApi.data(), modelApi.list(), componentApi.unlocked(), componentApi.all(), componentApi.packs()])
     if (requestGeneration !== generation) return
-    const [walletResult, modelResult, componentResult, allComponentResult] = results
+    const [walletResult, modelResult, componentResult, allComponentResult, treeResult] = results
+    techTree.value = treeResult.status === 'fulfilled' ? treeResult.value.data.packs : []
     if (walletResult.status === 'fulfilled') wallet.value = walletResult.value.data
     if (modelResult.status === 'fulfilled') models.value = modelResult.value.data || []
     if (componentResult.status === 'fulfilled') components.value = componentResult.value.data || []
@@ -60,6 +62,7 @@ export function useDataStore() {
     models.value = []
     components.value = []
     allComponents.value = []
+    techTree.value = []
     ground.value = null
     window.lifePaperGround = null
     loading.value = false
@@ -181,14 +184,10 @@ export function useDataStore() {
       error.value = cause.message
     }
   }
-  async function unlockComponent(id) {
+  async function unlockPack(id, paid) {
     const requestGeneration = generation
-    const result = await componentApi.unlock(id)
-    if (requestGeneration !== generation) return
-    const unlocked = result.data.component
-    if (!components.value.some((item) => item.id === unlocked.id)) components.value = [...components.value, unlocked]
-    if (wallet.value) wallet.value = { ...wallet.value, energy_coins: result.data.energy_coins, gold_coins: result.data.gold_coins }
-    return unlocked
+    await componentApi.unlockPack(id, paid)
+    if (requestGeneration === generation) await load()
   }
-  return { worlds, gameServers, tutorials, worldMode, worldsLoading, activeWorld, activeWorldId, wallet, ground, models, components, allComponents, unlockedComponents, lockedComponents, loading, error, load, loadWorlds, selectWorldMode, openTutorial, createLocal, reset, clearError, selectWorld, closeWorld, loadGround, setActiveWorldStatus, unlockComponent }
+  return { worlds, gameServers, tutorials, worldMode, worldsLoading, activeWorld, activeWorldId, wallet, ground, models, components, allComponents, unlockedComponents, lockedComponents, techTree, loading, error, load, loadWorlds, selectWorldMode, openTutorial, createLocal, reset, clearError, selectWorld, closeWorld, loadGround, setActiveWorldStatus, unlockPack }
 }

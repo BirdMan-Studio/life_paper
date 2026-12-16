@@ -1,0 +1,38 @@
+[
+  {
+    "id": "base", "name": "基础生命包", "name_en": "Starter pack",
+    "description": "构建第一个生物模型所需的躯体和器官。",
+    "description_en": "Bodies and organs for your first organism.",
+    "icon": "🧬", "x": 0, "y": 1, "requires": [],
+    "components": ["small_body_1", "jet_organ_1", "absorption_organ_1", "skin_1", "reaction_structure_1", "gas_chamber_1"],
+    "unlock": { "default_unlocked": true, "methods": [] }
+  },
+  {
+    "id": "basic_sensors", "name": "基础传感器包", "name_en": "Basic sensors",
+    "description": "包含感光器官、触角和传感器组，为生物提供基础感知能力。",
+    "description_en": "A photosensor, antenna and sensor group for basic perception.",
+    "icon": "📡", "x": 0, "y": 3, "requires": [],
+    "components": ["photosensor_organ_1", "antenna_organ_1", "sensor_group_1"],
+    "unlock": { "default_unlocked": true, "methods": [] }
+  },
+  {
+    "id": "external", "name": "外器官扩展", "name_en": "External expansion",
+    "description": "增加两个外器官槽位，可同时装配更多感知或运动器官。",
+    "description_en": "Two extra external slots for sensing or propulsion.",
+    "icon": "🪶", "x": 1, "y": 0, "requires": ["base"],
+    "components": ["external_body_1"],
+    "unlock": { "default_unlocked": false, "methods": [
+      { "type": "model_count", "count": 1 }, { "type": "energy_coins", "amount": 100 }
+    ] }
+  },
+  {
+    "id": "internal", "name": "内器官扩展", "name_en": "Internal expansion",
+    "description": "增加两个内器官槽位，为反应结构和气室留出更多空间。",
+    "description_en": "Two extra internal slots for reaction structures and gas chambers.",
+    "icon": "🫧", "x": 1, "y": 2, "requires": ["base"],
+    "components": ["internal_body_1"],
+    "unlock": { "default_unlocked": false, "methods": [
+      { "type": "model_count", "count": 3 }, { "type": "energy_coins", "amount": 200 }
+    ] }
+  }
+]

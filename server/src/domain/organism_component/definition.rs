@@ -89,6 +89,7 @@ pub enum ComponentUnlockMethod {
     EnergyCoins { amount: u64 },
     GoldCoins { amount: u64 },
     Achievement { achievement_id: String },
+    ModelCount { count: u32 },
 }
 
 /// 解锁组件所需的条件。多个方式之间是 OR 关系。

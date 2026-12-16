@@ -13,6 +13,7 @@ pub enum UnlockResult {
     Unlocked,
     AlreadyUnlocked,
     InsufficientFunds,
+    MissingPrerequisite,
 }
 
 impl ComponentUnlockRepository {
@@ -31,27 +32,21 @@ impl ComponentUnlockRepository {
         Ok(ids.into_iter().collect())
     }
 
+    pub async fn model_count(&self, user_id: i64) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM organism_models WHERE owner_user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
     pub async fn unlock_with_methods(
         &self,
         user_id: i64,
-        component_id: &str,
+        components: &[String],
+        required: &[String],
         methods: &[ComponentUnlockMethod],
     ) -> Result<UnlockResult, sqlx::Error> {
         let mut transaction = self.pool.begin().await?;
-
-        // Repeated unlock requests are idempotent. Check this before looking at
-        // the wallet so an already-unlocked component never depends on balance.
-        let already_unlocked = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM user_unlocked_components WHERE user_id = $1 AND component_id = $2)",
-        )
-        .bind(user_id)
-        .bind(component_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if already_unlocked {
-            transaction.rollback().await?;
-            return Ok(UnlockResult::AlreadyUnlocked);
-        }
 
         sqlx::query(
             "INSERT INTO player_wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
@@ -67,19 +62,18 @@ impl ComponentUnlockRepository {
         .fetch_one(&mut *transaction)
         .await?;
 
-        // Another request may have completed the unlock while this request
-        // waited for the wallet row. Re-check after acquiring that lock so the
-        // loser of the race is idempotent instead of evaluating stale funds.
-        let already_unlocked = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM user_unlocked_components WHERE user_id = $1 AND component_id = $2)",
+        // Serialize purchases per wallet, then check the whole pack under the lock.
+        let owned = sqlx::query_scalar::<_, String>(
+            "SELECT component_id FROM user_unlocked_components WHERE user_id = $1 FOR UPDATE",
         )
         .bind(user_id)
-        .bind(component_id)
-        .fetch_one(&mut *transaction)
+        .fetch_all(&mut *transaction)
         .await?;
-        if already_unlocked {
-            transaction.rollback().await?;
+        if components.iter().all(|id| owned.contains(id)) {
             return Ok(UnlockResult::AlreadyUnlocked);
+        }
+        if !required.iter().all(|id| owned.contains(id)) {
+            return Ok(UnlockResult::MissingPrerequisite);
         }
 
         let mut charge = None;
@@ -98,6 +92,18 @@ impl ComponentUnlockRepository {
                 {
                     charge = Some(("gold_coins", i64::try_from(*amount).unwrap()));
                     break;
+                }
+                ComponentUnlockMethod::ModelCount { count } => {
+                    let saved = sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM organism_models WHERE owner_user_id = $1",
+                    )
+                    .bind(user_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                    if saved >= i64::from(*count) {
+                        charge = Some(("none", 0));
+                        break;
+                    }
                 }
                 ComponentUnlockMethod::Achievement { achievement_id } => {
                     let achieved = sqlx::query_scalar::<_, bool>(
@@ -121,13 +127,13 @@ impl ComponentUnlockRepository {
         };
 
         let inserted = sqlx::query(
-            "INSERT INTO user_unlocked_components (user_id, component_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO user_unlocked_components (user_id, component_id) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
         )
         .bind(user_id)
-        .bind(component_id)
+        .bind(components)
         .execute(&mut *transaction)
         .await?
-        .rows_affected() == 1;
+        .rows_affected() > 0;
         if !inserted {
             transaction.rollback().await?;
             return Ok(UnlockResult::AlreadyUnlocked);
