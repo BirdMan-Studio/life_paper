@@ -311,6 +311,13 @@ fn execute_with_matter(
         let builtin = builtin_component_api(part.component.as_str());
         let api = state.properties.api.as_ref().unwrap_or(&builtin);
         let (rate_mg_per_tick, material, angle_deg, in_place) = match command.action {
+            ComponentAction::MoveAntenna { angle_deg, length_px } => {
+                if part.component.as_str() == "antenna_organ_1" && (-60.0..=60.0).contains(&angle_deg)
+                    && (2.0..=40.0).contains(&length_px) {
+                    organism.component_states.get_mut(&command.component_id).unwrap().antenna = Some([angle_deg,length_px]);
+                }
+                continue;
+            }
             ComponentAction::React { .. } => continue,
             ComponentAction::JetInPlace {
                 material,
@@ -852,6 +859,199 @@ pub fn advance_with_matter(
     }
 }
 
+fn antenna_points(o: &OrganismInstance, id: uuid::Uuid, pending: Option<[f64;2]>) -> Option<(Point<f64>, Point<f64>)> {
+    let part = o.composition.components.get(&id)?;
+    let state = o.component_states.get(&id)?;
+    if part.component.as_str() != "antenna_organ_1" || state.durability == 0 {return None;}
+    let [angle,length] = pending.or(state.antenna).unwrap_or([0., 2.]);
+    let theta = (f64::from(part.placement.rotation_mdeg)/1000. + angle).to_radians();
+    let base = local_position(part,o);
+    let p = pose(o);
+    Some((p * Point::from(base), p * Point::from(base + vector![theta.cos(),theta.sin()] * length)))
+}
+
+// One sparse broad phase per immutable pose snapshot. Keep UUID order for AI results.
+#[derive(Default)]
+pub(crate) struct OrganismSpatialIndex {
+    cells: std::collections::HashMap<(i64, i64), Vec<uuid::Uuid>>,
+}
+
+impl OrganismSpatialIndex {
+    fn cells_for(a: Point<f64>, b: Point<f64>, pad: f64) -> impl Iterator<Item = (i64, i64)> {
+        let cell = |v: f64| (v / 64.0).floor() as i64;
+        let xs = cell(a.x.min(b.x) - pad)..=cell(a.x.max(b.x) + pad);
+        let ys = cell(a.y.min(b.y) - pad)..=cell(a.y.max(b.y) + pad);
+        xs.flat_map(move |x| ys.clone().map(move |y| (x, y)))
+    }
+
+    pub(super) fn build(world: &World) -> Self {
+        let mut index = Self::default();
+        for o in world.organisms.values() {
+            let transform = pose(o);
+            for body in o.composition.components.values() {
+                let size = body.placement.size;
+                if body.placement.host_body.is_some() || size.width_px == 0 {
+                    continue;
+                }
+                // A circumscribed square covers the capsule at any rotation.
+                let center = transform * Point::from(local_position(body, o));
+                let radius = f64::from(size.length_px.max(size.width_px)) / 2.0;
+                for cell in Self::cells_for(center, center, radius) {
+                    let ids = index.cells.entry(cell).or_default();
+                    if ids.last() != Some(&o.id) {
+                        ids.push(o.id);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn nearby<'a>(&self, world: &'a World, a: Point<f64>, b: Point<f64>, pad: f64)
+        -> impl Iterator<Item = &'a OrganismInstance> + use<'a>
+    {
+        let mut ids = std::collections::BTreeSet::new();
+        for cell in Self::cells_for(a, b, pad) {
+            if let Some(bucket) = self.cells.get(&cell) {
+                ids.extend(bucket.iter().copied());
+            }
+        }
+        ids.into_iter().map(move |id| &world.organisms[&id])
+    }
+}
+
+// Antennae are retractable sensors, not rigid colliders. Retract before
+// changing direction, then sweep the entire tip along the new shaft.
+fn resolved_antenna(
+    index: &OrganismSpatialIndex,
+    o: &OrganismInstance,
+    world: &World,
+    terrains: &TerrainRegistry,
+    id: uuid::Uuid,
+    pending: Option<[f64; 2]>,
+) -> Option<[f64; 2]> {
+    use rapier2d_f64::parry::query::{cast_shapes, ShapeCastOptions};
+    let part = o.composition.components.get(&id)?;
+    let state = o.component_states.get(&id)?;
+    let [angle, requested] = pending.or(state.antenna).unwrap_or([0., 2.]);
+    let (base, end) = antenna_points(o, id, Some([angle, requested]))?;
+    let Some(dir) = (end - base).try_normalize(1e-9) else {
+        return Some([angle, 0.]);
+    };
+    let mut length = requested;
+    let tip = Ball::new(2.5);
+    let start = Isometry::translation(base.x, base.y);
+    let mut limit = |at: &Isometry<f64>, shape: &dyn Shape| {
+        if length <= 0.0 { return; }
+        match cast_shapes(&start, &dir, &tip, at, &Vector::zeros(), shape,
+                          ShapeCastOptions::with_max_time_of_impact(length)) {
+            Ok(Some(hit)) => length = (hit.time_of_impact - 0.01).max(0.0),
+            Ok(None) => {}
+            Err(_) => length = 0.0,
+        }
+    };
+    let tile = Cuboid::new(vector![0.5, 0.5]);
+    for y in ((base.y.min(end.y)-2.5).floor() as i32)..=((base.y.max(end.y)+2.5).floor() as i32) {
+        for x in ((base.x.min(end.x)-2.5).floor() as i32)..=((base.x.max(end.x)+2.5).floor() as i32) {
+            let center = vector![f64::from(x)+0.5, f64::from(y)+0.5];
+            let delta = center - base.coords;
+            if (delta - dir * delta.dot(&dir).clamp(0., requested)).norm_squared() <= 10.30
+                && blocked(world, terrains, x, y) {
+                limit(&Isometry::new(center, 0.), &tile);
+            }
+        }
+    }
+    // The host is convex and the allowed +/-60 degrees point outward.
+    // Exempt only that mounting body, not other bodies in the same organism.
+    for other in std::iter::once(o).chain(index.nearby(world, base, end, 2.5).filter(|v| v.id != o.id)) {
+        let p = pose(other);
+        for body in other.composition.components.values() {
+            let size = body.placement.size;
+            if body.placement.host_body.is_some() || size.width_px == 0
+                || (other.id == o.id && Some(body.id) == part.placement.host_body) {
+                continue;
+            }
+            let at = p * Isometry::new(local_position(body, other),
+                (f64::from(body.placement.rotation_mdeg)/1000.).to_radians());
+            let half = f64::from(size.length_px.saturating_sub(size.width_px))/2.;
+            let shape = Capsule::new_x(half, f64::from(size.width_px)/2.);
+            limit(&at, &shape);
+        }
+    }
+    Some([angle, length])
+}
+
+// Resolve against all final body poses, before publishing the replay frame.
+pub(crate) fn resolve_antennae(world: &mut World, terrains: &TerrainRegistry) {
+    let index = std::sync::OnceLock::new();
+    let mut changes = Vec::new();
+    for o in world.organisms.values() {
+        for part in o.composition.components.values() {
+            if part.component.as_str() == "antenna_organ_1" {
+                if let Some(value) = resolved_antenna(
+                    index.get_or_init(|| OrganismSpatialIndex::build(world)),
+                    o, world, terrains, part.id, None,
+                ) {
+                    changes.push((o.id, part.id, value));
+                }
+            }
+        }
+    }
+    for (owner, id, value) in changes {
+        if let Some(state) = world.organisms.get_mut(&owner).and_then(|o| o.component_states.get_mut(&id)) {
+            state.antenna = Some(value);
+        }
+    }
+}
+
+fn touches(o: &OrganismInstance, shape: &SharedShape) -> bool {
+    geometry(o).is_some_and(|g| contact(&Isometry::identity(),shape.as_ref(),&pose(o),g.shape.as_ref(),0.)
+        .is_ok_and(|hit| hit.is_some()))
+}
+
+pub(super) fn sense(
+    index: &OrganismSpatialIndex,
+    o: &OrganismInstance,
+    world: &World,
+    terrains: &TerrainRegistry,
+    id: uuid::Uuid,
+    pending: Option<[f64; 2]>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let actual = resolved_antenna(index, o, world, terrains, id, pending)?;
+    let (_, tip) = antenna_points(o,id,Some(actual))?;
+    let mut tiles = Vec::new();
+    let mut matter = BTreeMap::new();
+    for dy in -15..=15 {
+        for dx in -15..=15 {
+            let x = (tip.x.round() as i32).saturating_add(dx);
+            let y = (tip.y.round() as i32).saturating_add(dy);
+            if (f64::from(x)-tip.x).powi(2)+(f64::from(y)-tip.y).powi(2)>225. {continue;}
+            let pos = MapPosition{x,y};
+            for (key,mg) in world.matter.at(world,pos) {
+                *matter.entry(key).or_insert(0.0) += mg;
+            }
+            let g = world.ground_properties(pos);
+            tiles.push(json!({"x":x,"y":y,"terrain":world.terrain_at(pos),"height":g.height,
+                "temperature":g.temperature,"moisture":g.moisture,"nutrients":g.nutrients}));
+        }
+    }
+    let disk = SharedShape::compound(vec![(Isometry::translation(tip.x,tip.y),SharedShape::ball(15.))]);
+    let organisms: Vec<_> = index.nearby(world, tip, tip, 15.).filter(|other|other.id != o.id && touches(other,&disk))
+        .map(|other|json!({"id":other.id,"name":other.name,"position":other.position})).collect();
+    Some(json!({"data":{"tip":{"x":tip.x,"y":tip.y},"matter_mg":matter,"tiles":tiles,"organisms":organisms}}))
+}
+
+// Contact geometry is independent of any future damage rules.
+#[allow(dead_code)]
+fn antenna_shape(o: &OrganismInstance, id: uuid::Uuid) -> Option<SharedShape> {
+    let (base, tip) = antenna_points(o, id, None)?;
+    Some(SharedShape::compound(vec![
+        (Isometry::identity(), SharedShape::capsule(base, tip, 1.0)),
+        (Isometry::translation(tip.x, tip.y), SharedShape::ball(2.5)),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,6 +1102,86 @@ mod tests {
             .unwrap()
             .build();
         (world, terrains)
+    }
+
+    #[test]
+    fn antenna_index_covers_negative_boundaries_and_deduplicates() {
+        let (mut world, _) = flat("grassland");
+        let mut near = creature(0);
+        near.position = MapPosition { x: -65, y: 0 };
+        let id = near.id;
+        world.organisms.insert(id, near);
+        let mut far = creature(0);
+        far.position.x = 5000;
+        world.organisms.insert(far.id, far);
+        let index = OrganismSpatialIndex::build(&world);
+        let tip = Point::new(-63., 1.);
+        for radius in [0.0, 15.0] {
+            let ids: Vec<_> = index.nearby(&world, tip, tip, radius).map(|o| o.id).collect();
+            assert_eq!(ids, vec![id]);
+        }
+    }
+
+    #[test]
+    fn antenna_sweep_stops_at_thin_wall_and_matches_sense() {
+        let terrains = create_default_terrain_registry().unwrap();
+        let mut editor = WorldGeneratorEditor::new(&terrains, "grassland").unwrap();
+        editor.fill_rectangle(MapPosition { x: -100, y: -41 }, 200, 1, "wall").unwrap();
+        let mut world = editor.build();
+        let registry = create_default_component_registry().unwrap();
+        let mut model = BiologicalOrganism::new(OrganismProgramId::new());
+        let root = model.add_component("small_body_1", &registry).unwrap();
+        let id = model.add_component("antenna_organ_1", &registry).unwrap();
+        model.connect(root, id, &registry).unwrap();
+        let mut o = OrganismInstance::from_model(model.id, 7, "wall".into(), model, &registry).unwrap();
+        let owner = o.id;
+        let part = o.composition.components.get_mut(&id).unwrap();
+        part.placement.position = Some(MapPosition { x: 0, y: -20 });
+        part.placement.rotation_mdeg = 270_000;
+        let request = [0., 40.];
+        let preview = sense(&OrganismSpatialIndex::build(&world), &o, &world, &terrains, id, Some(request)).unwrap();
+        o.component_states.get_mut(&id).unwrap().antenna = Some(request);
+        world.organisms.insert(owner, o);
+        resolve_antennae(&mut world, &terrains);
+        let o = &world.organisms[&owner];
+        let (_, tip) = antenna_points(o, id, None).unwrap();
+        assert!((tip.y + 37.5).abs() < 0.02);
+        assert!((preview["data"]["tip"]["y"].as_f64().unwrap() - tip.y).abs() < 1e-6);
+        assert_eq!(resolved_antenna(&OrganismSpatialIndex::build(&world), o, &world, &terrains, id, Some([60., 10.])), Some([60., 10.]));
+        // The body can move independently and push the probe fully in.
+        world.organisms.get_mut(&owner).unwrap().position.y = -19;
+        resolve_antennae(&mut world, &terrains);
+        assert_eq!(world.organisms[&owner].component_states[&id].antenna, Some([0., 0.]));
+    }
+
+    #[test]
+    fn antenna_contact_preserves_durability() {
+        let (mut world, terrains) = flat("grassland");
+        let registry = create_default_component_registry().unwrap();
+        let mut model = BiologicalOrganism::new(OrganismProgramId::new());
+        let root = model.add_component("small_body_1", &registry).unwrap();
+        let id = model.add_component("antenna_organ_1", &registry).unwrap();
+        model.connect(root, id, &registry).unwrap();
+        let mut o = OrganismInstance::from_model(model.id, 7, "probe".into(), model, &registry).unwrap();
+        o.ai.pending_commands.push(ComponentCommand {
+            component_id: id,
+            action: ComponentAction::MoveAntenna {angle_deg: 30., length_px: 40.},
+        });
+        let (_, tip) = antenna_points(&o,id,Some([30.,40.])).unwrap();
+        let mut other = creature(0);
+        other.position = MapPosition {x: tip.x.round() as i32, y: tip.y.round() as i32};
+        world.organisms.insert(other.id, other);
+        advance(&mut o, &world, &terrains);
+        world.organisms.insert(o.id, o.clone());
+        resolve_antennae(&mut world, &terrains);
+        let o = &world.organisms[&o.id];
+        let [angle, length] = o.component_states[&id].antenna.unwrap();
+        assert_eq!(angle, 30.);
+        assert!(length > 0. && length < 40.);
+        let probe = antenna_shape(&o, id).unwrap();
+        assert!(!world.organisms.values().any(|other| other.id != o.id && touches(other, &probe)));
+        assert_eq!(o.component_states[&id].durability, 5);
+        assert_eq!(o.component_states[&root].durability, 100);
     }
 
     #[test]
@@ -1185,7 +1465,7 @@ mod tests {
             .total_mg
             .values()
             .sum::<f64>();
-        assert!((remaining - 152.0).abs() < 1e-9);
+        assert!((remaining - 22.4).abs() < 1e-9);
         organism
             .component_states
             .get_mut(&root)

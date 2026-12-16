@@ -5,9 +5,38 @@ export function createOrganismMesh(parts) {
   const group = new THREE.Group()
   const hosts = new Map()
   group.userData.hosts = hosts
+  group.userData.antennae = new Map()
   const loader = new SVGLoader()
-  const layers = parts.flatMap(part => [part, ...(part.details || []).map(detail => ({ ...part, d: detail.d, fill: detail.fill, fillOpacity: detail.opacity, stroke: "none" }))])
+  const layers = parts.flatMap(part => part.antennaMount ? [part] : [part, ...(part.details || []).map(detail => ({ ...part, d: detail.d, fill: detail.fill, fillOpacity: detail.opacity, stroke: "none" }))])
   for (const [index, part] of layers.entries()) {
+    if (part.antennaMount) {
+      // The parent already flips Y. Rotate about the mount and stretch only the shaft.
+      const mount = part.antennaMount
+      const shaft = new THREE.Mesh(new THREE.PlaneGeometry(1, 2).translate(.5, 0, 0),
+        new THREE.MeshBasicMaterial({ color: 0x52877c, side: THREE.DoubleSide, transparent: true }))
+      const tip = new THREE.Mesh(new THREE.CircleGeometry(2.5, 32),
+        new THREE.MeshBasicMaterial({ color: 0x9edcc2, side: THREE.DoubleSide, transparent: true }))
+      shaft.userData.partOrder = index * 2
+      tip.userData.partOrder = index * 2 + 1
+      group.add(shaft, tip)
+      const arm = {
+        state: mount.state,
+        set(angle, length) {
+          this.state = [angle, length]
+          shaft.visible = tip.visible = length > 0
+          const theta = (mount.normal + angle) * Math.PI / 180
+          const size = length * mount.scale
+          shaft.position.set(mount.x, mount.y, 0)
+          shaft.rotation.z = theta
+          shaft.scale.set(size, mount.scale, 1)
+          tip.scale.setScalar(mount.scale)
+          tip.position.set(mount.x + size * Math.cos(theta), mount.y + size * Math.sin(theta), 0)
+        }
+      }
+      arm.set(...mount.state)
+      group.userData.antennae.set(part.id, arm)
+      continue
+    }
     // Assign attributes through the DOM so catalog values cannot inject SVG markup.
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     const path = document.createElementNS(svg.namespaceURI, 'path')

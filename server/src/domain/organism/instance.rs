@@ -27,6 +27,8 @@ pub struct InitialContainerContents {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ComponentState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antenna: Option<[f64; 2]>,
     /// Fractional oxygen carried by this intake, in hundredths of a microlitre.
     #[serde(default)]
     pub oxygen_remainder: u8,
@@ -159,6 +161,7 @@ impl OrganismInstance {
                 (
                     *id,
                     ComponentState {
+                        antenna: None,
                         oxygen_remainder: 0,
                         reaction_energy_fraction: 0.0,
                         reaction_gas_fraction: BTreeMap::new(),

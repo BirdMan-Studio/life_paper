@@ -159,6 +159,8 @@ impl Worker {
                             }
                             Err(error) => error,
                         }
+                    } else if method == "identify" {
+                        context.identify(&message["params"], &commands)
                     } else if method == "component_vision" {
                         json!({"error": {"code": "NOT_IMPLEMENTED", "message": "vision requires the world lighting and occlusion simulation"}})
                     } else {

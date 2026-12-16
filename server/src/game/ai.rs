@@ -23,11 +23,13 @@ pub struct AiRuntime {
 }
 
 pub struct AiContext {
+    spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     pub payload: Value,
     world: Arc<World>,
     organism: OrganismInstance,
     full_visibility: bool,
     elements: Arc<crate::domain::ElementRegistry>,
+    terrains: Arc<crate::domain::TerrainRegistry>,
 }
 
 impl AiContext {
@@ -36,6 +38,8 @@ impl AiContext {
         world: Arc<World>,
         organism: &OrganismInstance,
         elements: Arc<crate::domain::ElementRegistry>,
+        terrains: Arc<crate::domain::TerrainRegistry>,
+        spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     ) -> Self {
         let full_visibility = metadata.is_tutorial() || world.ai_full_visibility;
         let mut me = serde_json::to_value(organism).expect("serializable organism");
@@ -83,6 +87,8 @@ impl AiContext {
             organism: organism.clone(),
             full_visibility,
             elements,
+            terrains,
+            spatial,
         };
         let tile = context.query("get_tile", &json!(organism.position));
         context.payload["world"]["_tiles"] = json!([tile["data"]]);
@@ -105,6 +111,7 @@ impl AiContext {
             rate_ml_per_tick: Option<f64>,
             material: Option<String>,
             angle_deg: Option<f64>,
+            length_px: Option<f64>,
         }
         let error =
             |code: &str, message: &str| json!({"error": {"code": code, "message": message}});
@@ -135,6 +142,17 @@ impl AiContext {
             .api
             .clone()
             .unwrap_or_else(|| builtin_component_api(part.component.as_str()));
+        if request.method == "move_antenna" {
+            if part.component.as_str() != "antenna_organ_1" || state.durability == 0 {
+                return Err(error("FORBIDDEN", "requires a working antenna"));
+            }
+            let angle_deg = request.angle_deg.filter(|a| (-60.0..=60.0).contains(a))
+                .ok_or_else(|| error("BAD_REQUEST","invalid angle"))?;
+            let length_px = request.length_px.filter(|l| (2.0..=40.0).contains(l))
+                .ok_or_else(|| error("BAD_REQUEST","invalid length"))?;
+            return Ok(ComponentCommand { component_id: request.component_id,
+                action: ComponentAction::MoveAntenna { angle_deg, length_px } });
+        }
         let spec = match request.method.as_str() {
             "jet" | "jet_in_place" => api.jet.as_ref(),
             "absorb_air" | "absorb_matter" => api.absorption.as_ref(),
@@ -215,6 +233,19 @@ impl AiContext {
             component_id: request.component_id,
             action,
         })
+    }
+
+    pub fn identify(&self, params: &Value, commands: &[crate::domain::organism_component::ComponentCommand]) -> Value {
+        let Some(id) = params["component_id"].as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()) else {
+            return json!({"error":{"code":"BAD_REQUEST","message":"invalid component"}});
+        };
+        let pending = commands.iter().find(|c| c.component_id == id).and_then(|c| match c.action {
+            crate::domain::organism_component::ComponentAction::MoveAntenna{angle_deg,length_px} => Some([angle_deg,length_px]),
+            _ => None,
+        });
+        let index = self.spatial.get_or_init(|| super::dynamics::OrganismSpatialIndex::build(&self.world));
+        super::dynamics::sense(index, &self.organism, &self.world, &self.terrains, id, pending)
+            .unwrap_or_else(|| json!({"error":{"code":"FORBIDDEN","message":"requires a working antenna"}}))
     }
 
     pub fn query(&self, method: &str, params: &Value) -> Value {
@@ -581,6 +612,8 @@ mod tests {
                 world,
                 &organism,
                 Arc::new(crate::domain::create_default_element_registry().unwrap()),
+                self.worlds.terrains(),
+                Default::default(),
             )
         }
         async fn execute(&self, code: &str, timeout_ms: u64, max_queries: usize) -> AiOutput {
@@ -625,6 +658,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn antenna_senses_from_requested_tip() {
+        let f = Fixture::with_components(false, false, &["antenna_organ_1"]);
+        let output = f.execute(r#"def main(game):
+    part = next(p for p in game.me.components.values() if p.component == 'antenna_organ_1')
+    assert part.durability == 5
+    part.移动(-60, 40)
+    info = part.识别()
+    assert 670 < len(info['tiles']) < 750
+    assert 'matter_mg' in info and 'organisms' in info
+    part.move(60, 2)
+    assert info['tip'] != part.identify()['tip']
+    try:
+        part.move(61, 2)
+        assert False
+    except ValueError:
+        pass
+"#, 5000, 256).await;
+        assert!(output.report.ok, "{:?}", output.report);
+        assert_eq!(output.report.commands.len(), 1);
     }
 
     #[tokio::test]

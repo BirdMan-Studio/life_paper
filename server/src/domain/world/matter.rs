@@ -72,7 +72,7 @@ pub struct LaunchState {
     pub velocity: [f64; 2],
 }
 
-const RECOVERY: u64 = 1000;
+const RECOVERY: u64 = 10_000;
 
 // Row-major offsets within the bounding square. Adjacent equal cells share a run.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -214,13 +214,13 @@ impl From<SavedWorldMatter> for WorldMatter {
 }
 
 fn recovery_ticks(excess_mg: f64) -> u64 {
-    // Every deficit recovers in <=1000 ticks. Total deposits bound every cell's excess.
+    // Every deficit recovers in <= RECOVERY ticks. Total deposits bound every cell's excess.
     let decay = if excess_mg > RESTORED_EPSILON_MG {
         ((RESTORED_EPSILON_MG / excess_mg).ln() / RETENTION_PER_TICK.ln()).ceil() as u64
     } else {
         0
     };
-    decay.max(1000).saturating_add(1)
+    decay.max(RECOVERY).saturating_add(1)
 }
 
 fn overlaps(a: &MatterRecord, b: &MatterRecord) -> bool {
@@ -278,9 +278,9 @@ fn intersects_region(record: &MatterRecord, center: MapPosition, radius_px: u32)
 pub fn grass_capacity_mg(properties: GroundProperties) -> f64 {
     use super::structure::NutrientTier;
     match properties.nutrient_tier() {
-        NutrientTier::Poor => 2.0,
-        NutrientTier::Medium => 5.0,
-        NutrientTier::Rich => 10.0,
+        NutrientTier::Poor => 0.4,
+        NutrientTier::Medium => 1.0,
+        NutrientTier::Rich => 2.0,
     }
 }
 
@@ -328,7 +328,7 @@ fn relax(amounts: &mut MatterAmounts, target: &MatterAmounts, ticks: u64) {
     for (id, mass) in amounts.iter_mut() {
         let default = target.get(id).copied().unwrap_or(0.0);
         *mass = if *mass < default {
-            (*mass + default * 0.001 * ticks as f64).min(default)
+            (*mass + default * ticks as f64 / RECOVERY as f64).min(default)
         } else {
             default + (*mass - default) * retention
         };
@@ -1107,12 +1107,12 @@ mod tests {
     #[test]
     fn fertility_boundaries_and_default_composition() {
         for (nutrients, capacity) in [
-            (0, 2.0),
-            (20, 2.0),
-            (21, 5.0),
-            (80, 5.0),
-            (81, 10.0),
-            (100, 10.0),
+            (0, 0.4),
+            (20, 0.4),
+            (21, 1.0),
+            (80, 1.0),
+            (81, 2.0),
+            (100, 2.0),
         ] {
             assert_eq!(
                 grass_capacity_mg(GroundProperties {
@@ -1128,11 +1128,11 @@ mod tests {
             .area(&world, MapPosition::default(), 5)
             .unwrap();
         assert_eq!(area.cell_count, 81);
-        close(total(&area.total_mg), 162.0);
-        close(total(&area.average_mg_per_cell), 2.0);
+        close(total(&area.total_mg), 32.4);
+        close(total(&area.average_mg_per_cell), 0.4);
         close(
             area.average_mg_per_cell[&ElementId::new("cellulose").unwrap()],
-            1.2,
+            0.24,
         );
         let empty = flat("wasteland");
         assert!(empty.matter.at(&empty, MapPosition::default()).is_empty());
@@ -1145,19 +1145,19 @@ mod tests {
         close(
             total(
                 &matter
-                    .absorb(&world, MapPosition::default(), 0, 2.0, None)
+                    .absorb(&world, MapPosition::default(), 0, 0.4, None)
                     .unwrap(),
             ),
-            2.0,
+            0.4,
         );
         matter.advance_tick();
-        close(total(&matter.at(&world, MapPosition::default())), 0.002);
-        matter.tick = 500;
-        close(total(&matter.at(&world, MapPosition::default())), 1.0);
-        matter.tick = 1000;
-        close(total(&matter.at(&world, MapPosition::default())), 2.0);
-        matter.tick = 2000;
-        close(total(&matter.at(&world, MapPosition::default())), 2.0);
+        close(total(&matter.at(&world, MapPosition::default())), 0.00004);
+        matter.tick = 5000;
+        close(total(&matter.at(&world, MapPosition::default())), 0.2);
+        matter.tick = 10000;
+        close(total(&matter.at(&world, MapPosition::default())), 0.4);
+        matter.tick = 20000;
+        close(total(&matter.at(&world, MapPosition::default())), 0.4);
     }
 
     #[test]
@@ -1166,8 +1166,8 @@ mod tests {
         let center = MapPosition::default();
         let mut matter = WorldMatter::default();
         close(
-            total(&matter.absorb(&world, center, 0, 2.0, None).unwrap()),
-            2.0,
+            total(&matter.absorb(&world, center, 0, 0.4, None).unwrap()),
+            0.4,
         );
         assert!(matter.at(&world, center).is_empty());
         close(
@@ -1177,11 +1177,11 @@ mod tests {
         assert!(matter.at(&world, center).is_empty());
         close(
             total(&matter.area(&world, center, 1).unwrap().total_mg),
-            7.0,
+            0.6,
         );
         close(
             total(&matter.absorb(&world, center, 1, 100.0, None).unwrap()),
-            7.0,
+            0.6,
         );
         assert!(matter.area(&world, center, 1).unwrap().total_mg.is_empty());
         assert!(
@@ -1198,7 +1198,7 @@ mod tests {
         let center = MapPosition::default();
         let water = ElementId::new("water").unwrap();
         let mut matter = WorldMatter::default();
-        matter.absorb(&world, center, 0, 2.0, None).unwrap();
+        matter.absorb(&world, center, 0, 0.4, None).unwrap();
         matter
             .deposit(center, 0, [(water.clone(), 1.0)].into(), None)
             .unwrap();
@@ -1210,9 +1210,9 @@ mod tests {
         let amounts = restored.at(&world, center);
         close(amounts[&water], 0.999);
         for (id, mass) in baseline(&world, center) {
-            close(amounts[&id], mass * 0.001);
+            close(amounts[&id], mass * 0.0001);
         }
-        close(total(&amounts), 1.001);
+        close(total(&amounts), 0.99904);
     }
 
     #[test]
@@ -1253,18 +1253,18 @@ mod tests {
             .map(|&p| total(&matter.at(&world, p)))
             .sum();
         close(
-            total(&matter.absorb(&world, first, 5, 50.0, None).unwrap()),
-            50.0,
+            total(&matter.absorb(&world, first, 5, 10.0, None).unwrap()),
+            10.0,
         );
         close(
-            total(&matter.absorb(&world, second, 5, 50.0, None).unwrap()),
-            50.0,
+            total(&matter.absorb(&world, second, 5, 10.0, None).unwrap()),
+            10.0,
         );
         let after: f64 = positions
             .iter()
             .map(|&p| total(&matter.at(&world, p)))
             .sum();
-        close(before - after, 100.0);
+        close(before - after, 20.0);
         let restored: WorldMatter =
             serde_json::from_slice(&serde_json::to_vec(&matter).unwrap()).unwrap();
         assert_eq!(restored, matter);
@@ -1289,7 +1289,7 @@ mod tests {
             component_id: Uuid::new_v4(),
         };
         matter
-            .absorb(&world, center, 0, 2.0, Some(source.clone()))
+            .absorb(&world, center, 0, 0.4, Some(source.clone()))
             .unwrap();
         let deadline = matter.records[0].expires_at_tick.unwrap();
         matter.tick = deadline - 1;
@@ -1301,8 +1301,8 @@ mod tests {
         assert!(saved.get("active_records").is_none());
         let mut restored: WorldMatter = serde_json::from_value(saved).unwrap();
         assert_eq!(restored, matter);
-        restored.absorb(&world, center, 0, 1.0, None).unwrap();
-        close(total(&restored.at(&world, center)), 1.0);
+        restored.absorb(&world, center, 0, 0.2, None).unwrap();
+        close(total(&restored.at(&world, center)), 0.2);
         assert_eq!(restored.active_records, vec![1]);
         assert_eq!(restored.records.len(), 2);
     }
@@ -1314,18 +1314,18 @@ mod tests {
         let first = MapPosition::default();
         let second = MapPosition { x: 2, y: 0 };
         let third = MapPosition { x: 4, y: 0 };
-        matter.absorb(&world, first, 1, 5.0, None).unwrap();
+        matter.absorb(&world, first, 1, 1.0, None).unwrap();
         let initial = matter.sync(first, 5, None).unwrap();
         assert!(initial.reset);
         assert_eq!(initial.records.len(), 1);
         let old_deadline = matter.records[0].expires_at_tick.unwrap();
         matter.tick = 900;
-        matter.absorb(&world, second, 1, 5.0, None).unwrap();
+        matter.absorb(&world, second, 1, 1.0, None).unwrap();
         matter.tick = 950;
-        matter.absorb(&world, third, 1, 5.0, None).unwrap();
+        matter.absorb(&world, third, 1, 1.0, None).unwrap();
         let deadline = matter.records[2].expires_at_tick.unwrap();
-        assert_eq!(old_deadline, 1000);
-        assert_eq!(deadline, 1950);
+        assert_eq!(old_deadline, 10000);
+        assert_eq!(deadline, 10950);
         assert_eq!(matter.records[0], initial.records[0].record);
         let delta = matter.sync(first, 5, Some(initial.cursor)).unwrap();
         assert!(!delta.reset);
@@ -1341,7 +1341,7 @@ mod tests {
                 .is_empty()
         );
         matter.tick = old_deadline;
-        assert!(total(&matter.at(&world, third)) < 2.0);
+        assert!(total(&matter.at(&world, third)) < 0.4);
         matter.tick = deadline;
         matter.advance_tick();
         assert!(matter.active_records.is_empty());
@@ -1434,7 +1434,7 @@ mod tests {
         matter
             .absorb(&world, MapPosition { x: 1, y: 0 }, 2, 7.0, None)
             .unwrap();
-        for tick in [900, 1001, 1901, 10000, 30000] {
+        for tick in [900, 1001, 10000, 10901, 30000] {
             matter.tick = tick;
             matter.advance_tick();
             let restored: WorldMatter =
@@ -1442,7 +1442,7 @@ mod tests {
             for position in cells(center, 4).unwrap() {
                 let amounts = matter.at(&world, position);
                 assert_eq!(restored.at(&world, position), amounts);
-                if tick >= 1901 {
+                if tick >= 10901 {
                     for (id, mass) in baseline(&world, position) {
                         assert!(amounts[&id] >= mass - 1e-12);
                     }
@@ -1458,12 +1458,12 @@ mod tests {
         let world = flat("grassland");
         let p = MapPosition::default();
         let mut m = WorldMatter::default();
-        m.absorb(&world, p, 0, 2.0, None).unwrap();
+        m.absorb(&world, p, 0, 0.4, None).unwrap();
         let a = m.records[0].clone();
-        m.tick = 500;
-        m.absorb(&world, p, 0, 0.5, None).unwrap();
+        m.tick = 5000;
+        m.absorb(&world, p, 0, 0.1, None).unwrap();
         assert_eq!(a, m.records[0]);
-        for (tick, expected) in [(500, 0.5), (750, 1.125), (1000, 1.75), (1500, 2.0)] {
+        for (tick, expected) in [(5000, 0.1), (7500, 0.225), (10000, 0.35), (15000, 0.4)] {
             m.tick = tick;
             close(total(&m.at(&world, p)), expected);
         }
@@ -1489,20 +1489,20 @@ mod tests {
         let world = flat("grassland");
         let p = MapPosition::default();
         let mut m = WorldMatter::default();
-        m.absorb(&world, p, 0, 1., None).unwrap();
+        m.absorb(&world, p, 0, 0.2, None).unwrap();
         let mut saved = serde_json::to_value(m).unwrap();
         let r = &mut saved["records"][0];
         assert!(r.get("removed_fraction").is_none());
         r.as_object_mut().unwrap().remove("debits");
         r["removed_fraction"] = serde_json::json!(0.5);
         let mut migrated: WorldMatter = serde_json::from_value(saved).unwrap();
-        migrated.tick = 250;
-        close(total(&migrated.at(&world, p)), 1.5);
+        migrated.tick = 2500;
+        close(total(&migrated.at(&world, p)), 0.3);
         let previous = migrated.records[0].clone();
-        migrated.absorb(&world, p, 0, 1., None).unwrap();
+        migrated.absorb(&world, p, 0, 0.2, None).unwrap();
         assert_eq!(migrated.records[0], previous);
-        migrated.tick = 1000;
-        close(total(&migrated.at(&world, p)), 1.75);
+        migrated.tick = 10000;
+        close(total(&migrated.at(&world, p)), 0.35);
     }
 
     #[test]
@@ -1510,11 +1510,11 @@ mod tests {
         let world = flat("grassland");
         let p = MapPosition::default();
         let mut m = WorldMatter::default();
-        m.absorb(&world, p, 0, 2., None).unwrap();
-        m.absorb(&world, p, 5, 80., None).unwrap();
+        m.absorb(&world, p, 0, 0.4, None).unwrap();
+        m.absorb(&world, p, 5, 16., None).unwrap();
         assert_eq!(m.records[1].debits.len(), 2);
-        m.tick = 500;
-        close(total(&m.at(&world, p)), 1.);
-        close(total(&m.at(&world, MapPosition { x: 1, y: 0 })), 1.5);
+        m.tick = 5000;
+        close(total(&m.at(&world, p)), 0.2);
+        close(total(&m.at(&world, MapPosition { x: 1, y: 0 })), 0.3);
     }
 }

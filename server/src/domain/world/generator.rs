@@ -530,7 +530,7 @@ mod tests {
             let point = MapPosition { x: -120, y: 460 };
             assert_eq!(tile_world.terrain_at(point).as_str(), expected);
             let amount: f64 = tile_world.matter.at(&tile_world, point).values().sum();
-            assert_eq!(amount, if expected == "grassland" { 5.0 } else { 0.0 });
+            assert_eq!(amount, if expected == "grassland" { 1.0 } else { 0.0 });
         }
     }
 

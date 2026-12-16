@@ -196,17 +196,33 @@ pub fn local_world_start(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let ai_enabled = mode == "tutorial";
+    // Python scripts run locally. Allow opening single-player saves without AI.
+    let ai_enabled = mode == "tutorial" || (mode == "singleplayer"
+        && std::env::var("LIFE_PAPER_SINGLEPLAYER_AI").as_deref() != Ok("0"));
+    let mut interpreter = PathBuf::from("python");
     if ai_enabled {
-        let mut python = Command::new("python");
-        python.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if cfg!(windows) {
+            let bundled = app.path().resource_dir().map_err(|e| e.to_string())?
+                .join("runtime/python/python.exe");
+            if bundled.is_file() || !cfg!(debug_assertions) {
+                interpreter = bundled;
+            }
+        }
+        let mut python = Command::new(&interpreter);
+        python.args(["-I", "-X", "utf8", "-c", "import json, math, importlib.abc, tempfile, threading"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         { use std::os::windows::process::CommandExt; python.creation_flags(0x08000000); }
         if !python.status().is_ok_and(|status| status.success()) {
-            return Err("教程脚本需要 Python 3，请安装 Python 并加入 PATH 后重试".into());
+            return Err(if interpreter.is_absolute() {
+                "内置 Python 运行时缺失或损坏，请修复游戏安装".into()
+            } else {
+                "本地生物 AI 需要可用的 Python 3 运行时".into()
+            });
         }
     }
-    let config = format!("server_id = \"local-{mode}\"\nhost = \"127.0.0.1\"\nport = {port}\ndata_dir = \"data\"\n[auth]\nmode = \"local\"\ntoken = {token:?}\n[ai]\nenabled = {ai_enabled}\n");
+    let python = serde_json::to_string(&interpreter).map_err(|e| e.to_string())?;
+    let config = format!("server_id = \"local-{mode}\"\nhost = \"127.0.0.1\"\nport = {port}\ndata_dir = \"data\"\n[auth]\nmode = \"local\"\ntoken = {token:?}\n[ai]\nenabled = {ai_enabled}\npython = {python}\n");
     let config_path = path.join("game-server.toml");
     fs::write(&config_path, config).map_err(|e| e.to_string())?;
     #[cfg(unix)]

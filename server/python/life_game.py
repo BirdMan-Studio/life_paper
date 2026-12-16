@@ -92,6 +92,22 @@ class AbsorptionControl:
         return self._control("absorb_matter", rate)
 
 
+class AntennaControl:
+    def move(self, angle, length):
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in (angle, length)):
+            raise TypeError("expected finite angle and length")
+        if not -60 <= angle <= 60 or not 2 <= length <= 40:
+            raise ValueError("angle: -60..60 degrees; length: 2..40 px")
+        self._query("component_command", {"component_id": self.id, "method": "move_antenna",
+                                         "angle_deg": angle, "length_px": length})
+
+    def identify(self):
+        return self._query("identify", {"component_id": self.id})
+
+    移动 = move
+    识别 = identify
+
+
 class VisionControl:
     def get_vision(self, angles=None):
         """Reserved for world lighting/occlusion; currently raises NotImplementedError."""
@@ -108,7 +124,7 @@ class VisionControl:
 def make_component(values, query, classes):
     api = values["api"]
     mixins = tuple(cls for key, cls in (
-        ("jet", JetControl), ("absorption", AbsorptionControl), ("vision", VisionControl)
+        ("jet", JetControl), ("absorption", AbsorptionControl), ("vision", VisionControl), ("antenna", AntennaControl)
     ) if api.get(key))
     if mixins not in classes:
         classes[mixins] = type("OrganismComponent", (*mixins, Component), {})

@@ -97,6 +97,10 @@ pub struct AiCommit {
 }
 
 impl WorldDirectory {
+    pub(crate) fn terrains(&self) -> Arc<TerrainRegistry> {
+        self.terrains.clone()
+    }
+
     pub fn new(terrains: Arc<TerrainRegistry>) -> Self {
         Self {
             terrains,
@@ -638,6 +642,7 @@ impl WorldDirectory {
                 &mut matter,
             );
         }
+        crate::game::dynamics::resolve_antennae(&mut updated, &self.terrains);
         updated.matter = matter;
         updated.tick = updated.tick.saturating_add(1);
         crate::tutorial::observe_tick(snapshot, &mut updated);
@@ -1335,7 +1340,7 @@ mod tests {
             .push(crate::domain::organism_component::ComponentCommand {
                 component_id: organ,
                 action: crate::domain::organism_component::ComponentAction::AbsorbMatter {
-                    rate_mg_per_tick: 50.0,
+                    rate_mg_per_tick: 10.0,
                 },
             });
         let first_id = organism.id;
@@ -1371,7 +1376,7 @@ mod tests {
                 .non_gas_contents_mg
                 .values()
                 .sum::<f64>()
-                - 50.0)
+                - 10.0)
                 .abs()
                 < 1e-9
         );
@@ -1379,7 +1384,7 @@ mod tests {
             .iter()
             .flat_map(|r| r.absorbed_mg.values())
             .sum();
-        assert!((removed - 100.0).abs() < 1e-9);
+        assert!((removed - 20.0).abs() < 1e-9);
         let record = &records[0];
         let initial_mass: f64 = before
             .matter

@@ -416,6 +416,8 @@ mod tests {
                     snapshot.clone(),
                     organism,
                     state.elements.clone(),
+                    state.terrains.clone(),
+                    Default::default(),
                 ),
             )
             .await

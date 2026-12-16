@@ -64,7 +64,7 @@ const info = computed(() => {
     if (state.value?.container && ['non_gas_capacity_mg', 'gas_capacity_ul'].includes(key)) continue
     if (key.startsWith('reaction_') && !hasReaction) continue
     if (!['max_durability', 'damage_weight', 'repair_weight'].includes(key) && !key.startsWith('reaction_') && !(properties[key] > 0)) continue
-    if (properties[key] != null) lines.push(`${t(`inspector.${label}`)}: ${properties[key]}${unit ? ` ${unit}` : ''}`)
+    if (properties[key] != null) lines.push(`${t(`inspector.${label}`)}: ${key === 'damage_weight' && properties[key] === 4294967295 ? '∞' : properties[key]}${unit ? ` ${unit}` : ''}`)
   }
   if (container) {
     if (hasMatter && container.non_gas_capacity_mg != null) lines.push(`${t('inspector.matterCapacity')}: ${container.non_gas_capacity_mg} mg`)

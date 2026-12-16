@@ -9,7 +9,7 @@ import { createOrganismMesh } from '../rendering/organismThree'
 import { createTerrainMaterial } from '../rendering/terrainMaterial'
 import { createTerrainSampler } from '../rendering/terrain'
 
-const props = defineProps({ running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
+const props = defineProps({ replay: Boolean, segment: Object, liveInterval: Number, running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
 const catalog = useDataStore().allComponents
 const emit = defineEmits(['tile-hover'])
 const host = ref(null)
@@ -135,6 +135,32 @@ onMounted(() => {
     }
     return active && props.running
   }
+  function pose(item) {
+    return {
+      x: item.motion?.x ?? item.position?.x ?? item.x ?? 0,
+      y: -(item.motion?.y ?? item.position?.y ?? item.y ?? 0),
+      angle: -(item.motion?.angle_rad ?? ((item.rotation_mdeg || 0) * Math.PI / 180000))
+    }
+  }
+
+  // Only animate Three.js transforms; snapshots remain authoritative.
+  function updateMotion(now) {
+    let active = false
+    for (const { mesh, from, to, clock, arms } of creatures.values()) {
+      const elapsed = clock?.interval ? (now - clock.start) / clock.interval : 0
+      const t = clock ? THREE.MathUtils.clamp(clock.progress + elapsed, 0, 1) : 1
+      mesh.position.set(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, 0)
+      const delta = to.angle - from.angle
+      mesh.rotation.z = from.angle + Math.atan2(Math.sin(delta), Math.cos(delta)) * t
+      for (const { arm, angle, length, turn, extension } of arms) {
+        arm.set(angle + turn * t, length + extension * t)
+        if (clock?.interval && t < 1 && (turn || extension)) active = true
+      }
+      if (clock?.interval && t < 1 && (from.x !== to.x || from.y !== to.y || delta !== 0)) active = true
+    }
+    return active
+  }
+
   function requestRender() {
     if (frame != null) return
     frame = requestAnimationFrame(now => {
@@ -150,7 +176,8 @@ onMounted(() => {
       const { width, height } = host.value.getBoundingClientRect()
       const current = renderer.getSize(drawSize)
       if (current.x !== width || current.y !== height) renderer.setSize(width, height)
-      const animate = updateInteriors(now)
+      const moving = updateMotion(now)
+      const animate = updateInteriors(now) || moving
       lastTime = animate ? now : 0
       renderer.render(scene, camera)
       if (cursor) pick()
@@ -195,7 +222,9 @@ onMounted(() => {
   watch([() => props.showOrganisms, () => props.showMatter], () => { applyLayerVisibility(); requestRender() }, { immediate: true })
   // Keep meshes and their local motion through position and storage polling.
   const creatures = new Map()
-  watch([() => props.organisms, catalog], ([list]) => {
+  watch([() => props.organisms, catalog, () => props.segment, () => props.replay, () => props.running], ([list]) => {
+    const upcoming = new Map(props.segment?.next.map(item => [item.id, item]) ?? [])
+    const start = performance.now()
     const definitions = new Map(catalog.value.map(definition => [definition.id, definition]))
     const catalogKey = JSON.stringify(catalog.value)
     const live = new Set()
@@ -206,12 +235,35 @@ onMounted(() => {
       const cached = creatures.get(key)
       let creature = cached?.mesh
       if (!cached || cached.signature !== signature || cached.catalogKey !== catalogKey) {
-        creature = createOrganismMesh(organismRenderParts(composition, definitions))
+        creature = createOrganismMesh(organismRenderParts(composition, definitions, item.component_states))
         creatures.set(key, { mesh: creature, signature, catalogKey })
       }
       live.add(creature)
-      creature.position.set(item.position?.x ?? item.x ?? 0, -(item.position?.y ?? item.y ?? 0), 0)
-      creature.rotation.z = -(item.rotation_mdeg || 0) * Math.PI / 180000
+      const entry = creatures.get(key)
+      const current = pose(item)
+      if (props.replay) {
+        entry.from = current
+        entry.to = upcoming.has(key) ? pose(upcoming.get(key)) : current
+        entry.clock = props.segment
+      } else if (cached && !cached.replay && props.running && props.liveInterval) {
+        const old = cached.mesh
+        entry.from = { x: old.position.x, y: old.position.y, angle: old.rotation.z }
+        entry.to = current
+        entry.clock = { start, interval: props.liveInterval, progress: 0 }
+      } else {
+        entry.from = entry.to = current
+        entry.clock = null
+      }
+      entry.arms = []
+      for (const [id, arm] of creature.userData.antennae) {
+        const currentState = item.component_states?.[id]?.antenna ?? [0, 2]
+        const [angle, length] = !props.replay && entry.clock
+          ? cached.mesh.userData.antennae.get(id)?.state ?? currentState : currentState
+        const [targetAngle, targetLength] = upcoming.get(key)?.component_states?.[id]?.antenna ?? currentState
+        const turn = THREE.MathUtils.euclideanModulo(targetAngle - angle + 180, 360) - 180
+        entry.arms.push({ arm, angle, length, turn, extension: targetLength - length })
+      }
+      entry.replay = props.replay
       creature.userData.organism = item
       if (!creature.parent) organismGroup.add(creature)
     }

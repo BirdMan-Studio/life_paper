@@ -65,10 +65,12 @@ pub struct ComponentApi {
     pub jet: Option<RateControl>,
     pub absorption: Option<RateControl>,
     pub vision: bool,
+    pub antenna: bool,
 }
 
 pub fn builtin_component_api(id: &str) -> ComponentApi {
     match id {
+        "antenna_organ_1" => ComponentApi { antenna: true, ..Default::default() },
         "jet_organ_1" => ComponentApi {
             jet: Some(RateControl {
                 max_rate_mg_per_tick: 200,
@@ -114,6 +116,7 @@ pub struct ComponentCommand {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComponentAction {
+    MoveAntenna { angle_deg: f64, length_px: f64 },
     React {
         inputs: std::collections::BTreeMap<String, f64>,
         outputs: std::collections::BTreeMap<String, f64>,
@@ -141,6 +144,7 @@ impl<'de> Deserialize<'de> for ComponentAction {
         #[derive(Deserialize)]
         #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
         enum SavedAction {
+            MoveAntenna { angle_deg: f64, length_px: f64 },
             React {
                 inputs: std::collections::BTreeMap<String, f64>,
                 outputs: std::collections::BTreeMap<String, f64>,
@@ -165,6 +169,7 @@ impl<'de> Deserialize<'de> for ComponentAction {
             },
         }
         Ok(match SavedAction::deserialize(deserializer)? {
+            SavedAction::MoveAntenna {angle_deg,length_px} => Self::MoveAntenna {angle_deg,length_px},
             SavedAction::React {
                 inputs,
                 outputs,

@@ -58,9 +58,9 @@ pub(super) fn plan(state: &ComponentState, action: &ComponentAction) -> Result<P
             .collect::<Vec<_>>()
     };
     let (a, b) = (normalize(inputs), normalize(outputs));
-    let energy = evaluate_reaction(&ELEMENTS, &a, &b)
-        .map_err(|_| "unknown material, invalid mass or unbalanced reaction")?
-        .organism_energy_delta_mj;
+    let reaction = evaluate_reaction(&ELEMENTS, &a, &b)
+        .map_err(|_| "unknown material, invalid mass or unbalanced reaction")?;
+    let energy = reaction.organism_energy_delta_mj;
     let limit = if energy > 0.0 {
         -f64::from(state.properties.reaction_min_mj_per_tick)
     } else {
@@ -94,7 +94,7 @@ pub(super) fn plan(state: &ComponentState, action: &ComponentAction) -> Result<P
     Ok(Plan {
         changes,
         energy,
-        progress: limit * fraction * speed / energy.abs().max(1.0),
+        progress: limit * fraction * speed / reaction.reaction_energy_mj.abs().max(1.0),
     })
 }
 
@@ -214,7 +214,8 @@ mod tests {
         let root = o.composition.root_body.unwrap();
         settle(&mut o, &cmd);
         let s = &o.component_states[&root];
-        assert_eq!(s.energy_mj, 105);
+        let stored = s.energy_mj as f64 + s.reaction_energy_fraction;
+        assert!((stored - (100.0 + 5.0 / 2.0)).abs() < 1e-9);
         let water = ElementId::new("water").unwrap();
         assert!((s.container.non_gas_contents_mg[&water] - 18.0 * 5.0 / 948.0).abs() < 1e-9);
         if let ComponentAction::React {
@@ -228,7 +229,7 @@ mod tests {
         }
         settle(&mut o, &cmd);
         let s = &o.component_states[&root];
-        assert!((s.energy_mj as f64 + s.reaction_energy_fraction - 100.0).abs() < 1e-9);
+        assert!((s.energy_mj as f64 + s.reaction_energy_fraction - (stored - 5.0)).abs() < 1e-9);
         assert!(s.container.non_gas_contents_mg[&water] < 1e-9);
         let oxygen = ElementId::new("oxygen").unwrap();
         assert!(

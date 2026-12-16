@@ -7,6 +7,12 @@ const root = fileURLToPath(new URL('../../', import.meta.url))
 const target = process.env.TAURI_ENV_TARGET_TRIPLE || execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1]
 if (!target || !/^[\w.-]+$/.test(target)) throw new Error('Missing or invalid Rust target triple')
 const debug = process.env.TAURI_ENV_DEBUG === 'true'
+if (target.includes('windows')) {
+  if (!target.startsWith('x86_64-') || process.platform !== 'win32') {
+    throw new Error('Bundled CPython currently requires a Windows host and Windows x64 target')
+  }
+  await import('./prepare-python.mjs')
+}
 const targetDir = path.join(root, 'target', 'desktop-engine')
 execFileSync('cargo', ['build', '-p', 'server', '--bin', 'game-server', '--target', target, '--target-dir', targetDir, ...(debug ? [] : ['--release'])], {
   cwd: root, stdio: 'inherit', windowsHide: true,

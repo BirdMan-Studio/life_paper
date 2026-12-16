@@ -47,6 +47,8 @@ struct VisualOrganism<'a> {
 
 #[derive(Serialize)]
 struct VisualComponent<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    antenna: Option<[f64; 2]>,
     durability: u32,
     energy_mj: u64,
     container: &'a ContainerState,
@@ -424,6 +426,7 @@ fn stage_at(
                 (
                     *id,
                     VisualComponent {
+                        antenna: s.antenna,
                         durability: s.durability,
                         energy_mj: s.energy_mj,
                         container: &s.container,

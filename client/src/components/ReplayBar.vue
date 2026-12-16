@@ -3,13 +3,13 @@ import {ref,onBeforeUnmount,onMounted} from 'vue'
 import {Play,Pause,StepBack,StepForward,X} from 'lucide-vue-next'
 import {apiRequest} from '../api/http'
 const props=defineProps({worldId:String})
-const emit=defineEmits(['frame','close','playing'])
+const emit=defineEmits(['frame','close','playing','segment'])
 const first=ref(0), last=ref(0), tick=ref(0), target=ref(0), speed=ref(1)
 const missing=ref(false)
 const playing=ref(false), error=ref(''), loading=ref(false)
 const batchSize = 12
 let timer, scene, ground, duration = 1000
-let batch, pending, generation = 0, deadline = 0
+let batch, pending, generation = 0, segment = null, run = 0
 
 function cancelRequest() {
   generation++
@@ -32,16 +32,25 @@ function fetchBatch(start) {
   return promise
 }
 
-function pause() {
+function freeze() {
+  run++
   clearTimeout(timer)
-  deadline = 0
+  if (segment?.interval) {
+    const progress = Math.min(1, segment.progress + (performance.now() - segment.start) / segment.interval)
+    segment = { ...segment, progress, interval: 0 }
+    emit('segment', segment)
+  }
+}
+
+function pause() {
+  freeze()
   playing.value = false
   emit('playing', false)
 }
 
-function schedule(reset = false) {
-  clearTimeout(timer)
-  if (reset) deadline = 0
+async function schedule() {
+  freeze()
+  const token = run
   if (!playing.value || loading.value) return
   if (tick.value >= last.value) return pause()
   const end = batch?.frames.at(-1)?.tick
@@ -51,11 +60,24 @@ function schedule(reset = false) {
       if (pending?.start === end + 1 && !loading.value) pending = null
     })
   }
-  const now = performance.now()
+  // Wait for both endpoints before starting the clock at batch boundaries.
+  const n = tick.value + 1
+  let next = batch?.frames.find(frame => frame.tick === n)
+  if (!next) {
+    try {
+      next = (await fetchBatch(n))?.frames[0]
+    } catch {
+      if (token !== run) return
+      pending = null
+    }
+    if (token !== run) return
+  }
+  const progress = segment?.progress ?? 0
   const interval = duration / speed.value
-  if (!deadline || now - deadline >= interval) deadline = now
-  deadline += interval
-  timer = setTimeout(() => load(tick.value + 1), Math.max(0, deadline - now))
+  segment = { progress, interval, start: performance.now(),
+    next: !missing.value && next?.tick === n && !next.missing && next.scene === scene ? next.organisms : [] }
+  emit('segment', segment)
+  timer = setTimeout(() => load(n), interval * (1 - progress))
 }
 
 async function load(n) {
@@ -78,6 +100,8 @@ async function load(n) {
       last.value = batch.last
       data = batch.frames[0]
     }
+    segment = null
+    emit('segment', null)
     tick.value = target.value = data.tick
     missing.value = !!data.missing
     if (missing.value) return
@@ -125,7 +149,7 @@ function clock(n){
   return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':')
 }
 onMounted(()=>load(0))
-onBeforeUnmount(()=>{clearTimeout(timer);cancelRequest()})
+onBeforeUnmount(()=>{run++;clearTimeout(timer);cancelRequest()})
 </script>
 <template>
   <div class="replay" aria-label="世界录像">
@@ -138,7 +162,7 @@ onBeforeUnmount(()=>{clearTimeout(timer);cancelRequest()})
       <input type="range" aria-label="录像时间轴" :min="first" :max="last" :value="target" @input="seek($event.target.value)"/>
       <span>Tick {{target}}</span>
       <span v-if="missing && !error" role="status">没有该帧</span>
-      <select v-model.number="speed" aria-label="播放速度" @change="schedule(true)"><option v-for="s in [0.5,1,2,4]" :key="s" :value="s">{{s}}×</option></select>
+      <select v-model.number="speed" aria-label="播放速度" @change="schedule()"><option v-for="s in [0.5,1,2,4]" :key="s" :value="s">{{s}}×</option></select>
     </template>
     <span v-if="error" role="alert">{{error}}</span><span v-else-if="!last">正在读取录像…</span>
     <button v-if="error" @click="load(target)">重试</button>

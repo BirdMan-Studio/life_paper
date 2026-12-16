@@ -101,6 +101,23 @@ export function surfaceWidth(model, id) {
 
 export function surfaceMarks(node, body) {
   const id = node.componentId
+  if (id === 'antenna_organ_1') {
+    const scale = node.displayScale || 1
+    const [offset, length] = node.antenna || [0, 2]
+    if (length <= 0) return []
+    const normal = body ? capsulePoint(body, node.anchorPpm ?? 0).angle : -90
+    const theta = (normal + offset) * Math.PI / 180
+    const point = (u,v) => [node.x + scale*(u*Math.cos(theta)-v*Math.sin(theta)),
+      node.y + scale*(u*Math.sin(theta)+v*Math.cos(theta))].join(' ')
+    const ring = Array.from({length:32}, (_,i) => {
+      const a = i*Math.PI/16
+      return point(length+2.5*Math.cos(a), 2.5*Math.sin(a))
+    })
+    return [
+      {fill:'#52877c', opacity:1, d:'M '+[point(0,-1),point(length,-1),point(length,1),point(0,1)].join(' L ')+' Z'},
+      {fill:'#9edcc2', opacity:1, d:'M '+ring.join(' L ')+' Z'}
+    ]
+  }
   if (node.model.assembly !== "surface" || !["photosensor_organ_1","jet_organ_1","absorption_organ_1"].includes(id)) return []
   const scale = node.displayScale || 1
   const width = surfaceWidth(node.model,id)*scale
@@ -139,9 +156,14 @@ export function renderPart(node, body) {
     width_px: node.size.width_px - bodyStroke, length_px: node.size.length_px - bodyStroke
   }} : node
   return {
+    antennaMount: node.componentId === 'antenna_organ_1' ? {
+      x: node.x, y: node.y, scale: node.displayScale || 1,
+      normal: body ? capsulePoint(body, node.anchorPpm ?? 0).angle : -90,
+      state: node.antenna || [0, 2]
+    } : null,
     details: plate ? plate.layers.map(([fill,d]) => ({ fill, d: scaledPath(d,node.size), opacity: 0.9 })) : external ? surfaceMarks(node,body) : [],
     interior: body && node.category === 'internal_organ' ? { host:body.id, x:node.x, y:node.y } : null,
-    hostClip: body ? { x: body.x, y: body.y, size: body.size, angle: (body.rotationMdeg || 0) * Math.PI / 180000 } : null,
+    hostClip: body && node.componentId !== 'antenna_organ_1' ? { x: body.x, y: body.y, size: body.size, angle: (body.rotationMdeg || 0) * Math.PI / 180000 } : null,
     id: node.id,
     d: external ? externalPath(node, body, grooveOffset(node.model,node.componentId)) : plate ? scaledPath(plate.shell,node.size) : solidPath(solid),
     transform: external ? '' : `translate(${node.x} ${node.y}) rotate(${(node.rotationMdeg || 0) / 1000})`,
@@ -155,13 +177,13 @@ export function renderPart(node, body) {
   }
 }
 
-export function organismRenderParts(composition, definitions) {
+export function organismRenderParts(composition, definitions, states = {}) {
   const components = Object.values(composition.components || {})
   const nodes = components.flatMap(component => {
     const definition = definitions.get(component.component || component.component_id)
     if (!definition?.model) return []
     const placement = component.placement || {}
-    return [{ id: component.id, componentId: definition.id || component.component || component.component_id, category: definition.category, model: definition.model,
+    return [{ id: component.id, antenna: states[component.id]?.antenna, componentId: definition.id || component.component || component.component_id, category: definition.category, model: definition.model,
       size: placement.size || definition.model.size, x: placement.position?.x ?? 0, y: placement.position?.y ?? 0,
       rotationMdeg: placement.rotation_mdeg || 0, hostBody: placement.host_body,
       anchorPpm: placement.surface_anchor?.perimeter_ppm, hasPosition: !!placement.position }]
@@ -179,7 +201,11 @@ export function organismRenderParts(composition, definitions) {
       if (!node.hasPosition) Object.assign(node, interiorPosition(body, index))
       interiorCounts.set(body.id, index + 1)
     }
-    if (node.model.assembly === 'surface' && node.anchorPpm != null) Object.assign(node, capsulePoint(body, node.anchorPpm))
+    // The server sweeps the antenna from its rounded simulation mount.
+    if (node.model.assembly === 'surface' && node.anchorPpm != null &&
+        !(node.componentId === 'antenna_organ_1' && node.hasPosition)) {
+      Object.assign(node, capsulePoint(body, node.anchorPpm))
+    }
   }
   for (const node of nodes) { node.x -= origin.x; node.y -= origin.y }
   return nodes.map(node => renderPart(node, byId.get(node.hostBody))).sort((a, b) => a.order - b.order)

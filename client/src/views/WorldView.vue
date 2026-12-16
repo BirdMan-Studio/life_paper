@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { shallowRef, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { organismApi, apiRequest, worldApi, downloadLocalModel } from '../api/http'
 import { ArrowLeft, BookOpen, ChevronRight, Crosshair, FileText, HardDrive, LogIn, Pause, Play, Plus, RefreshCw, Users } from 'lucide-vue-next'
 import LocalSaveList from '../components/LocalSaveList.vue'
@@ -18,6 +18,7 @@ const emit = defineEmits(['select-mode', 'select-tutorial', 'select-world', 'clo
 const modes = [{ id: 'singleplayer', label: '单人', icon: HardDrive }, { id: 'multiplayer', label: '多人', icon: Users }, { id: 'tutorial', label: '教程', icon: BookOpen }]
 const { t } = useI18n()
 const selectedWorldId = ref(null)
+const replaySegment = shallowRef(null)
 const replayOpen = ref(false), replayFrame = ref(null), replayPlaying = ref(false)
 const recordedGround = ref(null)
 let sourceGround
@@ -28,6 +29,7 @@ function displayFrame(frame){
   replayFrame.value=frame
 }
 function closeReplay(){
+  replaySegment.value=null
   replayOpen.value=false
   sourceGround=null
   recordedGround.value=null
@@ -157,7 +159,8 @@ async function refreshOrganismStates() {
   } catch { /* Retry on the next poll without interrupting the editor. */ }
   finally { polling = false }
 }
-onMounted(() => { pollTimer = window.setInterval(refreshOrganismStates, 1500) })
+const pollInterval = 1500
+onMounted(() => { pollTimer = window.setInterval(refreshOrganismStates, pollInterval) })
 onBeforeUnmount(() => { window.clearInterval(pollTimer); organismRequest += 1; emit('close-world') })
 const selectedWorld = computed(() => props.worlds?.find(world => world.id === selectedWorldId.value) || null)
 const soupTotal = computed(() => props.wallet?.bio_soup?.reduce((sum, item) => sum + item.amount, 0) || 0)
@@ -321,9 +324,9 @@ async function addOrganism(initialContents) {
     </template>
     <template v-else>
       <div class="world-workspace" :class="{replaying:replayOpen}">
-        <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" @frame="displayFrame" @playing="replayPlaying=$event" @close="closeReplay"/>
+        <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" @frame="displayFrame" @segment="replaySegment=$event" @playing="replayPlaying=$event" @close="closeReplay"/>
         <div class="world-map-panel">
-          <WorldScene ref="worldScene" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
+          <WorldScene ref="worldScene" :replay="replayOpen" :segment="replaySegment" :live-interval="pollInterval" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
             <template #controls>
               <details class="map-layer-menu">
                 <summary>图层</summary>

@@ -64,6 +64,7 @@ pub struct ReactionEnergy {
     pub output_energy_mj: f64,
     /// Negative releases energy to the organism; positive requires energy.
     pub reaction_energy_mj: f64,
+    /// Stored gain after conversion loss, or the full cost of an endothermic reaction.
     pub organism_energy_delta_mj: f64,
 }
 
@@ -152,7 +153,7 @@ pub fn evaluate_reaction(
         input_energy_mj: input.energy,
         output_energy_mj: output.energy,
         reaction_energy_mj: delta,
-        organism_energy_delta_mj: -delta,
+        organism_energy_delta_mj: if delta < 0.0 { -delta / 2.0 } else { -delta },
     })
 }
 
@@ -179,7 +180,8 @@ mod tests {
         let forward = evaluate_reaction(&registry, &input, &output).unwrap();
         let reverse = evaluate_reaction(&registry, &output, &input).unwrap();
         assert!(forward.reaction_energy_mj < 0.0);
-        assert_eq!(forward.organism_energy_delta_mj, 576.0);
+        assert_eq!(forward.organism_energy_delta_mj, 288.0);
+        assert_eq!(reverse.organism_energy_delta_mj, -576.0);
         assert_eq!(forward.reaction_energy_mj + reverse.reaction_energy_mj, 0.0);
     }
 
@@ -279,8 +281,8 @@ mod tests {
         )
         .unwrap();
         assert!(forward.organism_energy_delta_mj / 284.0 > sugar.organism_energy_delta_mj / 30.0);
-        assert!((forward.organism_energy_delta_mj - 22749.6).abs() < 1e-8);
-        assert!((sugar.organism_energy_delta_mj - 948.0).abs() < 1e-8);
+        assert!((forward.organism_energy_delta_mj - 11374.8).abs() < 1e-8);
+        assert!((sugar.organism_energy_delta_mj - 474.0).abs() < 1e-8);
         assert_eq!(forward.reaction_energy_mj, -reverse.reaction_energy_mj);
     }
 
@@ -300,7 +302,7 @@ mod tests {
             }
             let forward = evaluate_reaction(&registry, &input, &output).unwrap();
             let reverse = evaluate_reaction(&registry, &output, &input).unwrap();
-            assert!((forward.organism_energy_delta_mj - expected).abs() < 1e-8);
+            assert!((forward.organism_energy_delta_mj - expected / 2.0).abs() < 1e-8);
             assert_eq!(forward.reaction_energy_mj, -reverse.reaction_energy_mj);
         }
     }
@@ -320,7 +322,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert!((reaction.organism_energy_delta_mj - 44.45083125).abs() < 1e-8);
+        assert!((reaction.organism_energy_delta_mj - 22.225415625).abs() < 1e-8);
     }
 
     #[test]

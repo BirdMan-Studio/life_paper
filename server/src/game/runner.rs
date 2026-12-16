@@ -15,6 +15,7 @@ use uuid::Uuid;
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 struct WorldTick {
+    spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     snapshot: Arc<World>,
     pending: VecDeque<Uuid>,
     running: usize,
@@ -120,6 +121,7 @@ pub async fn run(
             ticks.insert(
                 id,
                 WorldTick {
+                    spatial: Default::default(),
                     snapshot,
                     pending,
                     running: 0,
@@ -168,12 +170,14 @@ pub async fn run(
             let snapshot = tick.snapshot.clone();
             let runtime = runtime.clone();
             let elements = elements.clone();
+            let terrains = worlds.terrains();
+            let spatial = tick.spatial.clone();
             let source = worlds.instance_dir(id, &instance_storage).join(organism_id.to_string());
             let storage_lock = model_storage_lock.clone();
             let handle = jobs.spawn(async move {
                 let organism = &snapshot.organisms[&organism_id];
                 let expected_calls = organism.ai.calls;
-                let context = AiContext::new(&metadata, snapshot.clone(), organism, elements);
+                let context = AiContext::new(&metadata, snapshot.clone(), organism, elements, terrains, spatial);
                 let output = runtime.run_scheduled(&source, storage_lock, context).await;
                 let (report, memory) = match output {
                     Ok(output) => (output.report, output.memory),

@@ -9,6 +9,13 @@ pub fn create_default_component_registry() -> Result<ComponentRegistry, Componen
 {
     let mut registry = ComponentRegistry::new();
 
+    registry.register("antenna_organ_1", "触角I", ComponentCategory::ExternalOrgan,
+        ComponentSlots::new().with(ComponentCategory::Body, 1), None)?;
+    let mut antenna = super::ComponentModel::for_category(ComponentCategory::ExternalOrgan);
+    antenna.size.length_px = 2;
+    antenna.appearance.stroke_width_px = 2;
+    antenna.appearance.range_radius_px = Some(15);
+    registry.set_model("antenna_organ_1", antenna)?;
     registry.register(
         "photosensor_organ_1",
         "感光器官I",
@@ -119,6 +126,8 @@ pub fn create_default_component_registry() -> Result<ComponentRegistry, Componen
             2,
             0,
         ),
+        // MAX represents exclusive damage on contact.
+        ("antenna_organ_1", 5, u32::MAX, 1, None, 0, 0, 0, 0, 0, 0),
         ("jet_organ_1", 50, 40, 10, Some(5_000), 0, 0, 0, 0, 0, 0),
         (
             "absorption_organ_1",
@@ -212,7 +221,7 @@ mod tests {
     #[test]
     fn registers_builtin_components_and_connection_slots() {
         let registry = create_default_component_registry().unwrap();
-        assert_eq!(registry.len(), 8);
+        assert_eq!(registry.len(), 9);
 
         let photosensor = registry.get("photosensor_organ_1").unwrap();
         assert!(photosensor.unlock.default_unlocked);

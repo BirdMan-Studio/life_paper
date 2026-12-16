@@ -3,3 +3,6 @@ dist/
 src-tauri/gen/
 src-tauri/target/
 .env*
+/python-*-embed-amd64.zip
+/src-tauri/runtime/python/
+/dew/
