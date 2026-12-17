@@ -13,7 +13,7 @@ use std::{
 use uuid::Uuid;
 
 pub const SEGMENT_TICKS: u64 = 100;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 // Playback data only. Never serialize an AI runtime or program into a public frame.
 #[derive(Serialize)]
@@ -29,7 +29,7 @@ struct ReplayFrame<'a> {
     matter: &'a WorldMatter,
     // End-of-tick keyframe for independent segment playback.
     #[serde(skip_serializing_if = "Option::is_none")]
-    matter_base: Option<Vec<&'a MatterRecord>>,
+    matter_base_refs: Option<Vec<String>>,
     tutorial: Option<Progress<'a>>,
 }
 
@@ -75,6 +75,57 @@ struct ReplayManifest {
     event_end: BTreeMap<u64, u64>,
     #[serde(default)]
     definition_last_tick: BTreeMap<String, u64>,
+    #[serde(default)]
+    baseline_last_tick: BTreeMap<String, u64>,
+}
+
+// Stable sequence ranges keep old blocks reusable when a withdrawal expires.
+// Each keyframe is independently readable without traversing earlier segments.
+fn block_path(root: &Path, key: &str) -> io::Result<PathBuf> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid matter block reference"));
+    }
+    Ok(root.join("baselines").join(format!("{key}.json.zst")))
+}
+
+fn store_base(
+    root: &Path,
+    rows: &[serde_json::Value],
+    tick: u64,
+    last: &mut BTreeMap<String, u64>,
+) -> io::Result<Vec<String>> {
+    let mut refs = Vec::new();
+    if !rows.is_empty() {
+        fs::create_dir_all(root.join("baselines"))?;
+    }
+    let bucket = |v: &serde_json::Value| v["original_sequence"].as_u64().unwrap_or(0) / 128;
+    for group in rows.chunk_by(|a,b| bucket(a) == bucket(b)) {
+        let bytes = serde_json::to_vec(group)?;
+        let key = format!("{:x}", Sha256::digest(&bytes));
+        let path = block_path(root, &key)?;
+        if !path.try_exists()? {
+            publish(&path, &zstd::stream::encode_all(bytes.as_slice(), 6)?)?;
+        }
+        last.insert(key.clone(), tick);
+        refs.push(key);
+    }
+    Ok(refs)
+}
+
+fn expand_base(root: &Path, frame: &mut serde_json::Value) -> io::Result<()> {
+    let Some(refs) = frame.as_object_mut().and_then(|o| o.remove("matter_base_refs")) else {
+        return Ok(());
+    };
+    let mut rows = Vec::new();
+    for key in serde_json::from_value::<Vec<String>>(refs)? {
+        let bytes = zstd::decode_all(fs::File::open(block_path(root, &key)?)?)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != key {
+            return Err(io::Error::other("corrupt matter block"));
+        }
+        rows.extend(serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)?);
+    }
+    frame["matter_base"] = serde_json::Value::Array(rows);
+    Ok(())
 }
 
 fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -174,6 +225,71 @@ impl Drop for Recorder {
     }
 }
 
+// A standard Zstd skippable frame with a four-byte application tag.
+// Existing readers transparently skip it; published segment paths never change.
+const COLD: &[u8; 12] = b"\x50\x2a\x4d\x18\x04\x00\x00\x00LP01";
+
+fn cool_segment(path: &Path, start: u64) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut header = [0; COLD.len()];
+    file.read_exact(&mut header)?;
+    if &header == COLD {
+        return Ok(false);
+    }
+    file.rewind()?;
+    let plain = zstd::decode_all(file)?;
+    if !plain.ends_with(b"\n") {
+        return Err(io::Error::other("incomplete replay segment"));
+    }
+    let mut prev = 0;
+    for line in plain.split_inclusive(|b| *b == b'\n') {
+        let stamp: Stamp = serde_json::from_slice(line)?;
+        if stamp.tick <= prev || stamp.tick < start || stamp.tick - start >= SEGMENT_TICKS {
+            return Err(io::Error::other("invalid segment tick order"));
+        }
+        prev = stamp.tick;
+    }
+    let mut encoded = COLD.to_vec();
+    let mut encoder = zstd::Encoder::new(&mut encoded, 5)?;
+    encoder.include_checksum(true)?;
+    encoder.write_all(&plain)?;
+    encoder.finish()?;
+    if zstd::decode_all(encoded.as_slice())? != plain {
+        return Err(io::Error::other("replay round trip mismatch"));
+    }
+    publish(path, &encoded)?;
+    Ok(true)
+}
+
+// Only segments strictly before the current append target are immutable.
+// Hold a read lease during conversion: playback can proceed concurrently;
+// release between files so a writer or world deletion can make progress.
+fn cool_segments(root: &Path, id: Uuid, disk: &ReplayLocks) -> io::Result<usize> {
+    let index: ReplayManifest = {
+        let _guard = disk.for_world(id).read().unwrap();
+        let data = match fs::read(root.join("manifest.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
+        serde_json::from_slice(&data)?
+    };
+    if index.schema_version != VERSION || index.world_id != id || index.segment_ticks != SEGMENT_TICKS {
+        return Err(io::Error::other("invalid replay for compaction"));
+    }
+    let mut count = 0;
+    for &start in index.event_end.keys() {
+        let end = start.saturating_add(SEGMENT_TICKS - 1);
+        if end < index.first_tick || end >= index.last_tick {
+            continue;
+        }
+        let _guard = disk.for_world(id).read().unwrap();
+        let path = root.join("segments").join(format!("{start}-{end}.jsonl.zst"));
+        count += usize::from(cool_segment(&path, start)?);
+    }
+    Ok(count)
+}
+
 fn sweep(storage: &Path, disk: &ReplayLocks) -> io::Result<()> {
     let cutoff = Utc::now() - chrono::Duration::days(1);
     for item in fs::read_dir(storage)? {
@@ -194,6 +310,11 @@ fn sweep(storage: &Path, disk: &ReplayLocks) -> io::Result<()> {
             && let Err(error) = expire(&root, id, cutoff)
         {
             tracing::warn!(%id,%error,"replay expiration failed");
+            continue;
+        }
+        drop(_lock);
+        if let Err(error) = cool_segments(&root, id, disk) {
+            tracing::warn!(%id,%error,"replay compaction failed");
         }
     }
     Ok(())
@@ -231,7 +352,7 @@ fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
             continue;
         };
         let end = start.saturating_add(SEGMENT_TICKS - 1);
-        if name == std::ffi::OsString::from(format!("{start}-{end}.jsonl"))
+        if name == std::ffi::OsString::from(format!("{start}-{end}.jsonl.zst"))
             && start <= index.last_tick
         {
             segments.insert(end, file.path());
@@ -244,7 +365,7 @@ fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
         } else {
             u64::MAX
         };
-        for line in BufReader::new(fs::File::open(file)?.take(limit)).lines() {
+        for line in BufReader::new(zstd::Decoder::new(fs::File::open(file)?.take(limit))?).lines() {
             let stamp: Stamp = serde_json::from_str(&line?)?;
             if stamp.tick >= index.first_tick && stamp.committed_at >= cutoff {
                 first = Some(stamp.tick);
@@ -280,7 +401,18 @@ fn expire(root: &Path, id: Uuid, cutoff: DateTime<Utc>) -> io::Result<()> {
             }
             false
         });
+        let mut old_blocks = Vec::new();
+        index.baseline_last_tick.retain(|hash, last| {
+            if *last < first - (first - 1) % SEGMENT_TICKS {
+                old_blocks.push(hash.clone());
+                return false;
+            }
+            true
+        });
         publish(&path, &serde_json::to_vec_pretty(&index)?)?;
+        for hash in old_blocks {
+            fs::remove_file(block_path(root, &hash)?)?;
+        }
         for hash in obsolete {
             fs::remove_file(root.join("definitions").join(format!("{hash}.json")))?;
         }
@@ -373,6 +505,7 @@ fn stage_at(
             recording_id: world_id,
             world_id,
             definition_last_tick: BTreeMap::new(),
+            baseline_last_tick: BTreeMap::new(),
             first_tick: tick,
             last_tick: 0,
             segment_ticks: SEGMENT_TICKS,
@@ -457,11 +590,15 @@ fn stage_at(
         scene_ref,
         organisms,
         matter: &world.matter,
-        matter_base: if (tick - 1) % SEGMENT_TICKS == 0
+        matter_base_refs: if (tick - 1) % SEGMENT_TICKS == 0
             || manifest.last_tick + 1 != tick
             || manifest.event_end.is_empty()
         {
-            world.matter.replay_base()
+            world.matter.replay_base().map(|records| {
+                let rows = records.into_iter().map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                store_base(&root, &rows, tick, &mut manifest.baseline_last_tick)
+            }).transpose()?
         } else {
             None
         },
@@ -473,9 +610,10 @@ fn stage_at(
     };
     let mut line = serde_json::to_vec(&frame)?;
     line.push(b'\n');
+    let line = zstd::stream::encode_all(line.as_slice(), 3)?;
     let start = ((tick - 1) / SEGMENT_TICKS) * SEGMENT_TICKS + 1;
     let end = start.saturating_add(SEGMENT_TICKS - 1);
-    let path = segments.join(format!("{start}-{end}.jsonl"));
+    let path = segments.join(format!("{start}-{end}.jsonl.zst"));
     let offset = if manifest.last_tick >= start {
         manifest.committed_bytes
     } else {
@@ -531,6 +669,26 @@ mod tests {
     }
 
     #[test]
+    fn baseline_blocks_reuse_and_integrity() {
+        let root = std::env::temp_dir().join(format!("blocks-{}", Uuid::new_v4()));
+        let mut last = BTreeMap::new();
+        let mut rows = vec![json!({"original_sequence":1}),json!({"original_sequence":130})];
+        let a = store_base(&root, &rows, 1, &mut last).unwrap();
+        rows.push(json!({"original_sequence":131}));
+        let b = store_base(&root, &rows, 101, &mut last).unwrap();
+        assert_eq!(last.len(), 3);
+        assert_eq!(a[0], b[0]);
+        assert_ne!(a[1], b[1]);
+        assert_eq!(last[&a[0]], 101);
+        let mut frame = json!({"matter_base_refs":b});
+        expand_base(&root, &mut frame).unwrap();
+        assert_eq!(frame["matter_base"],json!(rows));
+        fs::copy(block_path(&root,&a[0]).unwrap(),block_path(&root,&a[1]).unwrap()).unwrap();
+        assert!(expand_base(&root,&mut json!({"matter_base_refs":a})).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unified_events_follow_frame_commit_recovery_and_retention() {
         let base = std::env::temp_dir().join(format!("unified-replay-{}", Uuid::new_v4()));
         let id = Uuid::new_v4();
@@ -574,6 +732,14 @@ mod tests {
             recover(&root, id).unwrap();
             w.matter.finish_frame();
         }
+        let disk = ReplayLocks(std::array::from_fn(|_| RwLock::new(())));
+        let hot = root.join("segments/101-200.jsonl.zst");
+        let before = fs::read(&hot).unwrap();
+        let first = playback(&base, id, 7, 99).unwrap();
+        assert_eq!(cool_segments(&root, id, &disk).unwrap(), 1);
+        assert_eq!(cool_segments(&root, id, &disk).unwrap(), 0);
+        assert_eq!(fs::read(hot).unwrap(), before);
+        assert_eq!(playback(&base, id, 7, 99).unwrap(), first);
         assert!(!dir.join("matter/history").exists());
         assert_eq!(w.matter.history(0, 10).unwrap().records.len(), 3);
         assert_eq!(
@@ -590,6 +756,10 @@ mod tests {
             (2, 2, true)
         );
         assert_eq!(w.matter.history(2, 10).unwrap().records[0].sequence, 3);
+        assert_eq!(fs::read_dir(root.join("baselines")).unwrap().count(), 2);
+        expire(&root, id, cutoff + chrono::Duration::milliseconds(1)).unwrap();
+        assert_eq!(fs::read_dir(root.join("baselines")).unwrap().count(), 1);
+        assert_eq!(playback(&base, id, 7, 101).unwrap()["matter_base"].as_array().unwrap().len(), 3);
         expire(&root, id, cutoff + chrono::Duration::seconds(5)).unwrap();
         let page = w.matter.history(0, 10).unwrap();
         assert!(page.records.is_empty() && !page.has_more);
@@ -635,7 +805,7 @@ mod tests {
         assert!(!base.join(deleted.to_string()).exists());
         assert_eq!(playback(&base, id, 7, 0).unwrap()["tick"], 103);
         expire(&root, id, cutoff + chrono::Duration::seconds(1)).unwrap();
-        assert!(!root.join("segments/1-100.jsonl").exists());
+        assert!(!root.join("segments/1-100.jsonl.zst").exists());
         assert_eq!(playback(&base, id, 7, 1).unwrap()["first"], 101);
         expire(&root, id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         assert!(!root.exists());
@@ -677,7 +847,7 @@ mod tests {
             .unwrap();
         w.tick = 99;
         record(&base, id, &w).unwrap();
-        let path = root.join("segments/1-100.jsonl");
+        let path = root.join("segments/1-100.jsonl.zst");
         fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -689,7 +859,7 @@ mod tests {
         w.organisms.values_mut().next().unwrap().position.x = 42;
         record(&base, id, &w).unwrap();
         record(&base, id, &w).unwrap();
-        let raw = fs::read_to_string(path).unwrap();
+        let raw = String::from_utf8(zstd::decode_all(fs::File::open(path).unwrap()).unwrap()).unwrap();
         for key in [
             "private_key",
             "program_id",
@@ -786,8 +956,8 @@ pub(crate) fn matter_events(
         } else {
             u64::MAX
         };
-        let file = fs::File::open(root.join("segments").join(format!("{start}-{end}.jsonl")))?;
-        for line in BufReader::new(file.take(bytes)).lines() {
+        let file = fs::File::open(root.join("segments").join(format!("{start}-{end}.jsonl.zst")))?;
+        for line in BufReader::new(zstd::Decoder::new(file.take(bytes))?).lines() {
             let row: Row = serde_json::from_str(&line?)?;
             if row.tick < index.first_tick || row.tick > index.last_tick {
                 continue;
@@ -881,7 +1051,7 @@ pub fn playback_batch(
     let mut models = BTreeMap::new();
     for start in (start..=stop).step_by(SEGMENT_TICKS as usize) {
         let end = start.saturating_add(SEGMENT_TICKS - 1);
-        let path = root.join("segments").join(format!("{start}-{end}.jsonl"));
+        let path = root.join("segments").join(format!("{start}-{end}.jsonl.zst"));
         let file = match fs::File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             other => other?,
@@ -891,7 +1061,7 @@ pub fn playback_batch(
         } else {
             u64::MAX
         };
-        let mut reader = BufReader::new(file.take(limit));
+        let mut reader = BufReader::new(zstd::Decoder::new(file.take(limit))?);
         let mut line = String::new();
         while reader.read_line(&mut line)? != 0 {
             if !line.ends_with('\n') {
@@ -910,6 +1080,7 @@ pub fn playback_batch(
                 break;
             }
             let mut frame: Value = serde_json::from_str(&line)?;
+            expand_base(&root, &mut frame)?;
             let key = frame["scene_ref"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("missing scene"))?;
