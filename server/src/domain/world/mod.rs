@@ -17,5 +17,5 @@ pub(crate) use matter::MatterRecord;
 pub use matter::{MatterHistory, MatterSource, MatterSync, WorldMatter};
 pub use structure::{
     GroundGenerationConfig, GroundProperties, GroundTerrainProfile, MapPosition,
-    NoiseChannelConfig, NoiseShape, TerrainArea, TerrainLayer, World,
+    NoiseChannelConfig, NoiseShape, TerrainArea, TerrainLayer, World, WorldDifficulty,
 };

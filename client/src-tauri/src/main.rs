@@ -8,6 +8,7 @@ fn main() {
         .manage(local_worlds::LocalGames::default())
         .invoke_handler(tauri::generate_handler![
             local_worlds::local_world_list,
+            local_worlds::open_program_folder,
             local_worlds::local_tutorial_catalog,
             local_worlds::local_world_check,
             local_worlds::local_world_start

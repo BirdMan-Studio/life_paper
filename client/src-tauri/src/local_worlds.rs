@@ -21,6 +21,43 @@ impl LocalGames {
         }
     }
 }
+#[tauri::command]
+pub fn open_program_folder(
+    app: tauri::AppHandle, mode: String, world_id: String, organism_id: String,
+) -> Result<(), String> {
+    let id = |s: &str| uuid::Uuid::parse_str(s).map(|v| v.to_string()).map_err(|_| "无效的存档标识");
+    let root = directory(&app, &mode)?.join("data").join("worlds");
+    let mut folder = root.clone();
+    let mut expected = root.canonicalize().map_err(|e| e.to_string())?;
+    for part in [id(&world_id)?, "organisms".into(), id(&organism_id)?] {
+        folder.push(&part);
+        expected.push(part);
+    }
+    if folder.canonicalize().ok().as_ref() != Some(&expected) || !folder.is_dir() {
+        return Err("生物代码目录不存在或路径异常，请刷新文件列表后重试".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        // Pass a native directory path to the shell, not Explorer command-line switches.
+        let native: PathBuf = folder.components().collect();
+        let path: Vec<u16> = native.as_os_str().encode_wide().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), null(), path.as_ptr(), null(), null(), 1)
+        } as isize;
+        if result <= 32 {
+            return Err(format!("打开代码目录失败（系统错误 {result}）：{}", native.display()));
+        }
+    }
+    #[cfg(not(windows))]
+    Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+        .arg(folder).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(windows)]
 fn engine_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

@@ -24,12 +24,15 @@ use std::{
 use uuid::Uuid;
 
 const MAX_COMPONENTS: usize = 256;
+#[path = "organism_model_sync.rs"]
+mod program_sync;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/organism-models", post(create_model).get(list_models))
         .route("/organism-models/{model_id}", delete(delete_model))
         .route("/organism-models/{model_id}/folder", get(list_folder))
+        .route("/organism-models/{model_id}/sync", get(program_sync::sync).put(program_sync::sync))
         .route("/organism-models/{model_id}/folders", post(create_folder))
         .route(
             "/organism-models/{model_id}/files",
@@ -46,6 +49,7 @@ pub fn routes() -> Router<AppState> {
 
 pub fn instance_routes() -> Router<GameState> {
     Router::new()
+        .route("/worlds/{world_id}/organisms/{organism_id}/sync", get(program_sync::sync).put(program_sync::sync))
         .route(
             "/worlds/{world_id}/organisms/{organism_id}/folder",
             get(list_folder),
@@ -314,7 +318,7 @@ async fn list_folder(
     headers: HeaderMap,
     Path(ids): Path<BTreeMap<String, Uuid>>,
     Query(query): Query<EntryPathQuery>,
-) -> Result<Json<DataResponse<Vec<FolderEntry>>>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
     let _storage_guard = state.organism_model_storage_lock.lock().await;
     let (_, target) = program_path(&state, &ids, session.user_id, &query.path, true).await?;
@@ -338,7 +342,10 @@ async fn list_folder(
         });
     }
     entries.sort_by(|a, b| a.kind.cmp(b.kind).then(a.name.cmp(&b.name)));
-    Ok(Json(DataResponse { data: entries }))
+    let modified = tokio::fs::metadata(&target).await.map_err(map_entry_error)?
+        .modified().map_err(fs_error)?.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis();
+    Ok(Json(serde_json::json!({"data": entries, "modified_ms": modified})))
 }
 
 async fn create_folder(
@@ -385,7 +392,7 @@ async fn read_file(
     headers: HeaderMap,
     Path(ids): Path<BTreeMap<String, Uuid>>,
     Query(query): Query<EntryPathQuery>,
-) -> Result<Bytes, ApiError> {
+) -> Result<impl axum::response::IntoResponse, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
     let _storage_guard = state.organism_model_storage_lock.lock().await;
     let (_, target) = program_path(&state, &ids, session.user_id, &query.path, false).await?;
@@ -395,10 +402,10 @@ async fn read_file(
     if !metadata.is_file() {
         return Err(ApiError::BadRequest("指定路径不是文件".to_string()));
     }
-    tokio::fs::read(target)
-        .await
-        .map(Bytes::from)
-        .map_err(map_entry_error)
+    let modified = metadata.modified().map_err(fs_error)?
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let bytes = tokio::fs::read(target).await.map_err(map_entry_error)?;
+    Ok(([("x-program-modified-ms", modified.to_string()), ("cache-control", "no-store".to_owned())], Bytes::from(bytes)))
 }
 
 async fn delete_entry(

@@ -103,6 +103,19 @@ fn total_usage(roots: &[PathBuf]) -> Result<Usage, ApiError> {
     Ok(total)
 }
 
+pub fn check_replace(roots: &[PathBuf], root: &Path, stage: &Path) -> Result<(), ApiError> {
+    let total = total_usage(roots)?;
+    let old = usage(root)?;
+    let new = usage(stage)?;
+    if (new.bytes > old.bytes && total.bytes + (new.bytes - old.bytes) > MAX_USER_BYTES)
+        || (new.entries > old.entries && total.entries + (new.entries - old.entries) > MAX_USER_ENTRIES)
+        || new.entries > MAX_PROGRAM_ENTRIES + 1
+    {
+        return Err(ApiError::StorageQuotaExceeded);
+    }
+    Ok(())
+}
+
 pub fn check_write(
     roots: &[PathBuf],
     root: &Path,

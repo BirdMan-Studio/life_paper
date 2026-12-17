@@ -628,6 +628,35 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         let other = transfer::sign(&key, "game-entry", "game-1", 8, ()).unwrap();
+        // Two game clients start from the same revision; exactly one may publish.
+        let sync = format!("{path}/{id}/sync");
+        let (status, manifest) = request(&app, "GET", &sync, &token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{manifest}");
+        let put = |session: &str, code: &str| {
+            use sha2::{Digest, Sha256};
+            let mut files = manifest["files"].clone();
+            files["helpers/test.py"] = json!(format!("{:x}", Sha256::digest(code.as_bytes())));
+            let header = json!({
+                "version": manifest["version"], "files": files,
+                "uploads": [["helpers/test.py", code.len()]]
+            });
+            app.clone().oneshot(Request::builder().method("PUT").uri(&sync)
+                .header("Authorization", format!("Bearer {session}"))
+                .header("Content-Type", "application/octet-stream")
+                .body(Body::from(format!("{header}\n{code}"))).unwrap())
+        };
+        assert_eq!(put(&other, "foreign").await.unwrap().status(), StatusCode::FORBIDDEN);
+        let second = transfer::sign(&key, "game-entry", "game-1", 7, ()).unwrap();
+        let (a, b) = tokio::join!(put(&token, "alpha"), put(&second, "bravo"));
+        let (a, b) = (a.unwrap().status(), b.unwrap().status());
+        assert!(matches!((a, b), (StatusCode::OK, StatusCode::CONFLICT)
+            | (StatusCode::CONFLICT, StatusCode::OK)), "{a} / {b}");
+        let program = root.join("worlds").join(world_id).join("organisms").join(id);
+        assert_eq!(std::fs::read_to_string(program.join("helpers/test.py")).unwrap(),
+            if a == StatusCode::OK { "alpha" } else { "bravo" });
+        assert_eq!(std::fs::read(program.join("lib/asset.bin")).unwrap(), [0, 255, 128]);
+        let (_, after) = request(&app, "GET", &sync, &second, Value::Null).await;
+        assert_ne!(after["version"], manifest["version"]);
         assert_eq!(
             request(&app, "GET", &path, &other, Value::Null).await.0,
             StatusCode::FORBIDDEN

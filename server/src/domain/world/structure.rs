@@ -461,6 +461,13 @@ pub struct TerrainLayer {
     pub area: TerrainArea,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldDifficulty {
+    #[default]
+    VacationResort,
+}
+
 /// 一个逻辑上无限的世界。
 ///
 /// 未被任何区域覆盖的坐标使用 `default_terrain`。区域按写入顺序覆盖，后写入者优先。
@@ -477,6 +484,8 @@ pub struct World {
     pub matter: super::WorldMatter,
     #[serde(default)]
     pub ai_full_visibility: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_difficulty: Option<WorldDifficulty>,
     #[serde(default)]
     pub organisms:
         std::collections::BTreeMap<uuid::Uuid, crate::domain::organism::OrganismInstance>,
@@ -494,6 +503,7 @@ impl World {
             tutorial: None,
             matter: Default::default(),
             ai_full_visibility: false,
+            world_difficulty: None,
             default_terrain,
             organisms: Default::default(),
             terrain_layers,
@@ -565,6 +575,7 @@ impl PartialEq for World {
             && self.tutorial == other.tutorial
             && self.matter == other.matter
             && self.ai_full_visibility == other.ai_full_visibility
+            && self.world_difficulty == other.world_difficulty
             && self.organisms == other.organisms
             && self.default_terrain == other.default_terrain
             && self.terrain_layers == other.terrain_layers

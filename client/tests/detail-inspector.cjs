@@ -42,7 +42,7 @@ const os = require('node:os');
         }])),
       } });
       const instanceMode = ref(false);
-      const api = { folder: async () => ({ data: [] }) };
+      const api = { manifest: async () => ({ files: {}, version: 'empty', time: 0 }) };
       const root = document.createElement('div'); document.body.replaceChildren(root);
       document.body.style.minWidth = '0';
       createApp({ render: () => h(Detail, { key: model.value.id, model: model.value, instanceMode: instanceMode.value, programApi: api }) }).mount(root);

@@ -42,7 +42,7 @@ onBeforeUnmount(() => { request++; clearTimeout(copyTimer) })
 
 <template>
   <main class="api-docs">
-    <header class="docs-heading"><BookOpen :size="24" /><h2>API 文档</h2><small v-if="document">v{{ document.version }}</small><button class="icon-btn" title="刷新文档" aria-label="刷新文档" :disabled="loading" @click="refresh"><RefreshCw :size="17" /></button></header>
+    <header class="docs-heading"><BookOpen :size="24" /><h2>API 文档</h2><small v-if="document">v{{ document.version }}</small><button class="icon-btn" title="刷新文档" aria-label="刷新文档" :disabled="loading" @click="refresh"><RefreshCw :size="17" /></button><slot /></header>
     <div class="docs-source">{{ getApiBase() }}/python-api</div>
     <div class="docs-toolbar">
       <div class="docs-tabs" role="tablist" aria-label="文档目录"><button v-for="item in [['api', 'Python 接口'], ['substances', '物质'], ['components', '组件']]" :key="item[0]" role="tab" :aria-selected="tab === item[0]" :class="{ active: tab === item[0] }" @click="tab = item[0]">{{ item[1] }}</button></div>

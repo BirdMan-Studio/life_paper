@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { provide, computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppShell from './components/AppShell.vue'
 import LoginView from './views/LoginView.vue'
 import WorldView from './views/WorldView.vue'
@@ -18,6 +18,9 @@ const session = useSession()
 const data = useDataStore()
 const { t } = useI18n()
 const route = ref('world')
+const editorGuard = { canLeave: null }
+provide('editorGuard', editorGuard)
+function canLeaveEditor() { return editorGuard.canLeave?.() ?? true }
 const compact = ref(false)
 const notice = ref('')
 const noticeTone = ref('info')
@@ -51,7 +54,7 @@ onBeforeUnmount(() => window.removeEventListener('life-paper:unauthorized', expi
 <template>
   <ToastMessage :message="toastMessage" :tone="toastTone" @close="closeToast" />
   <LoginView v-if="!isReady" :loading="session.loading.value" @login="login" @register="register" @server-changed="serverChanged" />
-  <AppShell v-else :route="route" :compact="compact" :profile="session.profile.value" :wallet="data.wallet.value" :label="currentLabel" @navigate="route = $event" @toggle="compact = !compact" @logout="logout">
+  <AppShell v-else :route="route" :compact="compact" :profile="session.profile.value" :wallet="data.wallet.value" :label="currentLabel" @navigate="canLeaveEditor() && (route = $event)" @toggle="compact = !compact" @logout="canLeaveEditor() && logout()">
     <WorldView v-if="route === 'world'" :worlds="data.worlds.value" :tutorials="data.tutorials.value" :world-mode="data.worldMode.value" :world-ready="!!data.ground.value" :game-servers="data.gameServers.value" :active-world="data.activeWorld.value" :ground="data.ground.value" :wallet="data.wallet.value" :models="data.models.value" :loading="data.worldsLoading.value" :create-local-world="data.createLocal" :open-tutorial="data.openTutorial" @select-mode="data.selectWorldMode" @select-world="data.selectWorld" @close-world="data.closeWorld" @refresh-worlds="data.loadWorlds" @toggle-world="toggleWorld" @notify="saveNotice" />
     <CreaturesView :wallet="data.wallet.value" v-else-if="route === 'creatures'" :components="data.allComponents.value" :tree="data.techTree.value" :loading="data.loading.value" :unlock-action="unlockPack" />
     <ModelsView v-else-if="route === 'models'" :models="data.models.value" :components="data.unlockedComponents.value" :loading="data.loading.value" @open="openModel" @create="route = 'model-builder'" />

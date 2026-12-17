@@ -1,4 +1,5 @@
 target
+/output/
 .vscode
 client/src-tauri/binaries/
 

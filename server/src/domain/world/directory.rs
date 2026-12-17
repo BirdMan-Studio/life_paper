@@ -288,7 +288,7 @@ impl WorldDirectory {
         name: impl Into<String>,
         full_visibility: bool,
     ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
-        self.create_configured_player_world(user_id, level_id, name, full_visibility, None)
+        self.create_configured_player_world(user_id, level_id, name, full_visibility, Default::default(), None)
     }
 
     pub fn create_configured_player_world(
@@ -297,6 +297,7 @@ impl WorldDirectory {
         level_id: impl Into<String>,
         name: impl Into<String>,
         full_visibility: bool,
+        difficulty: super::WorldDifficulty,
         settings: Option<(u64, bool, Option<super::MapPosition>)>,
     ) -> Result<Arc<WorldInstance>, WorldDirectoryError> {
         let configured = settings
@@ -331,6 +332,10 @@ impl WorldDirectory {
                 *runtime = configured;
             }
             runtime.ai_full_visibility = full_visibility;
+            runtime.world_difficulty = Some(difficulty);
+            match difficulty {
+                super::WorldDifficulty::VacationResort => runtime.organisms.clear(),
+            }
         }
         drop(state);
         if let Err(error) = self.persist_created_world(&world) {

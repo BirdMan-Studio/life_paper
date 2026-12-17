@@ -137,13 +137,15 @@ export const worldApi = {
   },
   ground: (id) => apiRequest(`/worlds/${id}/ground`), create: (payload, serverId) => createWorld('/worlds', serverId, payload), pause: (id) => apiRequest(`/worlds/${id}/pause`, { method: 'POST' }), resume: (id) => apiRequest(`/worlds/${id}/resume`, { method: 'POST' }),
 }
-export async function createLocalWorld(mode, name, tutorialPackage, signal, generation) {
+export async function createLocalWorld(mode, name, tutorialPackage, signal, generation, fullVisibility = true) {
   const connection = await localWorlds.connect(mode, signal)
   const path = mode === 'tutorial' ? '/worlds/tutorial/import' : '/worlds'
   const response = await fetch(`${connection.api_url}${path}`, {
     method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
     headers: { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(mode === 'tutorial' ? tutorialPackage : { name, level_id: 'basic', generation }),
+    body: JSON.stringify(mode === 'tutorial' ? tutorialPackage : {
+      name, level_id: 'basic', world_difficulty: 'vacation_resort', ai_full_visibility: fullVisibility, generation,
+    }),
   })
   const result = await response.json()
   if (!response.ok) throw new ApiError(result?.error?.message || '本地世界创建失败', response.status)
@@ -197,9 +199,10 @@ export const organismApi = {
   program: (worldId, organismId) => {
     const base = `/worlds/${worldId}/organisms/${organismId}`
     return {
+      ...syncApi(() => base),
       status: () => apiRequest(`${base}/ai`),
       folder: (_id, path = '') => apiRequest(`${base}/folder?${new URLSearchParams({ path })}`),
-      file: async (_id, path) => (await apiRequestRaw(`${base}/files?${new URLSearchParams({ path })}`)).blob(),
+      file: async (_id, path) => programBlob(await apiRequestRaw(`${base}/files?${new URLSearchParams({ path })}`)),
       upload: (_id, path, file) => apiRequestRaw(`${base}/files?${new URLSearchParams({ path })}`, { method: 'PUT', body: file }),
       createFolder: (_id, path) => apiRequest(`${base}/folders`, { method: 'POST', body: JSON.stringify({ path }) }),
       deleteEntry: (_id, path) => apiRequest(`${base}/entries?${new URLSearchParams({ path })}`, { method: 'DELETE' }),
@@ -207,7 +210,7 @@ export const organismApi = {
     }
   },
 }
-export const modelApi = { list: () => apiRequest('/organism-models'), create: (payload) => apiRequest('/organism-models', { method: 'POST', body: JSON.stringify(payload) }), remove: (id) => apiRequest(`/organism-models/${id}`, { method: 'DELETE' }), folder: (id, path = '') => apiRequest(`/organism-models/${id}/folder?${new URLSearchParams({ path })}`), file: async (id, path) => (await apiRequestRaw(`/organism-models/${id}/files?${new URLSearchParams({ path })}`)).blob(), upload: (id, path, file) => apiRequestRaw(`/organism-models/${id}/files?${new URLSearchParams({ path })}`, { method: 'PUT', body: file }), createFolder: (id, path) => apiRequest(`/organism-models/${id}/folders`, { method: 'POST', body: JSON.stringify({ path }) }), deleteEntry: (id, path) => apiRequest(`/organism-models/${id}/entries?${new URLSearchParams({ path })}`, { method: 'DELETE' }), renameEntry: (id, path, name) => apiRequest(`/organism-models/${id}/entries`, { method: 'PATCH', body: JSON.stringify({ path, name }) }) }
+export const modelApi = { ...syncApi(id => `/organism-models/${id}`), list: () => apiRequest('/organism-models'), create: (payload) => apiRequest('/organism-models', { method: 'POST', body: JSON.stringify(payload) }), remove: (id) => apiRequest(`/organism-models/${id}`, { method: 'DELETE' }), folder: (id, path = '') => apiRequest(`/organism-models/${id}/folder?${new URLSearchParams({ path })}`), file: async (id, path) => programBlob(await apiRequestRaw(`/organism-models/${id}/files?${new URLSearchParams({ path })}`)), upload: (id, path, file) => apiRequestRaw(`/organism-models/${id}/files?${new URLSearchParams({ path })}`, { method: 'PUT', body: file }), createFolder: (id, path) => apiRequest(`/organism-models/${id}/folders`, { method: 'POST', body: JSON.stringify({ path }) }), deleteEntry: (id, path) => apiRequest(`/organism-models/${id}/entries?${new URLSearchParams({ path })}`, { method: 'DELETE' }), renameEntry: (id, path, name) => apiRequest(`/organism-models/${id}/entries`, { method: 'PATCH', body: JSON.stringify({ path, name }) }) }
 export const componentApi = { all: () => apiRequest('/organism-components'), unlocked: () => apiRequest('/organism-components/unlocked'), locked: () => apiRequest('/organism-components/locked'), packs: () => apiRequest('/component-packs'),
   unlockPack: (id, paid = false) => apiRequest(`/component-packs/${encodeURIComponent(id)}/unlock${paid ? '?paid=true' : ''}`, { method: 'POST' }) }
 export const storageKeys = { SERVER_KEY, TOKEN_KEY }
@@ -219,4 +222,17 @@ export const worldMatterApi = {
     return apiRequest(`/worlds/${worldId}/matter?${query}`)
   },
   history: (worldId, after = 0, limit = 100, signal) => apiRequest(`/worlds/${worldId}/matter/history?${new URLSearchParams({ after, limit })}`, { signal }),
+}
+
+async function programBlob(response) {
+  const blob = await response.blob()
+  const modified = Number(response.headers.get('x-program-modified-ms'))
+  return modified > 0 ? new File([blob], 'program', { type: blob.type, lastModified: modified }) : blob
+}
+
+function syncApi(base) {
+  return {
+    manifest: id => apiRequest(base(id) + '/sync', { cache: 'no-store' }),
+    commit: async (id, body) => (await apiRequestRaw(base(id) + '/sync', { method: 'PUT', body })).json(),
+  }
 }

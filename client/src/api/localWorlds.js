@@ -9,6 +9,7 @@ async function invoke(command, args) {
 }
 
 export const localWorlds = {
+  openProgramFolder: (mode, worldId, organismId) => invoke('open_program_folder', { mode, worldId, organismId }),
   list: mode => invoke('local_world_list', { mode }),
   catalog: (source, entries) => invoke('local_tutorial_catalog', { source, entries: entries ?? null }),
   async editSave(id, name) {

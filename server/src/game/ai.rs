@@ -90,8 +90,10 @@ impl AiContext {
             terrains,
             spatial,
         };
-        let tile = context.query("get_tile", &json!(organism.position));
-        context.payload["world"]["_tiles"] = json!([tile["data"]]);
+        if full_visibility {
+            let tile = context.query("get_tile", &json!(organism.position));
+            context.payload["world"]["_tiles"] = json!([tile["data"]]);
+        }
         context
     }
 
@@ -276,7 +278,7 @@ impl AiContext {
                     return bad("y must be a signed 32-bit integer");
                 };
                 let position = MapPosition { x, y };
-                if !self.full_visibility && position != self.organism.position {
+                if !self.full_visibility {
                     return json!({"error": {"code": "FORBIDDEN", "message": "this tile is outside your perception"}});
                 }
                 let properties = self.world.ground_properties(position);
@@ -683,6 +685,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restricted_default_program_runs_without_prefetched_tiles() {
+        let f = Fixture::new(false, false);
+        assert!(f.context().payload["world"].get("_tiles").is_none());
+        let output = f.execute(include_str!("../../python/main.py"), 5000, 256).await;
+        assert!(output.report.ok, "{:?}", output.report);
+        assert_eq!(output.memory.unwrap()["calls"], 1);
+    }
+
+    #[tokio::test]
     async fn python_entry_queries_real_terrain_and_memory_survives_restart() {
         let f = Fixture::new(true, false);
         let code = include_str!("../../python/main.py");
@@ -714,8 +725,12 @@ mod tests {
             "FORBIDDEN"
         );
         assert_eq!(
-            context.query("get_tile", &json!({"x": 0, "y": 0}))["data"]["terrain"],
-            "wall"
+            context.query("get_tile", &json!({"x": 0, "y": 0}))["error"]["code"],
+            "FORBIDDEN"
+        );
+        assert_eq!(
+            context.query("get_tiles", &json!({"points": [{"x": 0, "y": 0}]}))["error"]["code"],
+            "FORBIDDEN"
         );
         assert!(
             context

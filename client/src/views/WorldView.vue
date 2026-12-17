@@ -45,6 +45,7 @@ const worldScene = ref(null)
 const instanceProgramApi = computed(() => editingOrganism.value ? organismApi.program(selectedWorldId.value, editingOrganism.value.id) : null)
 const createBusy = ref(false)
 const creatingWorld = ref(false), worldName = ref('')
+const fullVisibility = ref(true)
 const worldSeed = ref(''), worldType = ref('normal'), fixedSpawn = ref(false)
 const spawnX = ref(0), spawnY = ref(0)
 const localMode = computed(() => props.worldMode === 'singleplayer')
@@ -199,13 +200,14 @@ async function createSavedWorld() {
       seed: worldSeed.value.trim() || null,
       world_type: worldType.value,
       spawn_point: fixedSpawn.value ? { x: spawnX.value, y: spawnY.value } : null,
-    })
+    }, fullVisibility.value)
     creatingWorld.value = false
   }
   catch (error) { emit('notify', error.message, 'error') }
   finally { createBusy.value = false }
 }
 function newLocalWorld() {
+  fullVisibility.value = true
   worldName.value = ''; worldSeed.value = ''; worldType.value = 'normal'
   fixedSpawn.value = false; spawnX.value = 0; spawnY.value = 0
   creatingWorld.value = true
@@ -252,7 +254,7 @@ async function addOrganism(initialContents) {
 </script>
 
 <template>
-  <ModelDetailView v-if="editingOrganism" :key="editingOrganism.id" :model="editingOrganism" :program-api="instanceProgramApi" instance-mode @back="editingOrganism = null" />
+  <ModelDetailView v-if="editingOrganism" :key="editingOrganism.id" :model="editingOrganism" :program-api="instanceProgramApi" :world-id="selectedWorldId" :world-mode="worldMode" instance-mode @back="editingOrganism = null" />
   <section v-else class="content world-hub">
     <template v-if="creatingWorld">
       <button class="world-back-btn" type="button" :disabled="createBusy" @click="creatingWorld = false"><ArrowLeft :size="17" />返回世界列表</button>
@@ -263,6 +265,11 @@ async function addOrganism(initialContents) {
           <label>种子<input v-model="worldSeed" inputmode="numeric" pattern="[0-9]+" maxlength="20" placeholder="留空则随机生成" /></label>
           <label>世界类型<select v-model="worldType"><option value="normal">普通</option><option value="flat">平坦</option></select></label>
           <small>{{ worldType === 'flat' ? '平地保留现有水域和围墙覆盖层。' : '直接通过种子生成地形，不添加水域和围墙覆盖层。' }}</small>
+          <label>世界难度<select disabled><option>度假胜地</option></select></label>
+          <small>世界不会自动生成其他生物。地形按所选世界类型生成，化学数值保持不变。</small>
+          <label>生物难度<select v-model="fullVisibility"><option :value="true">全知全能</option><option :value="false">真实生物</option></select></label>
+          <small v-if="fullVisibility">生物可通过 game.world 查询任意坐标的地形、环境和物质，以及全世界的生物概要。</small>
+          <small v-else>生物只能通过自身的感知器官（如触角）探测外界，包括脚下的地格。</small>
           <label class="spawn-check"><input v-model="fixedSpawn" type="checkbox" />固定出生点</label>
           <div v-if="fixedSpawn" class="spawn-coordinates">
             <label>X<input v-model.number="spawnX" required type="number" step="1" min="-2147479551" max="2147479551" /></label>

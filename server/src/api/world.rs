@@ -142,6 +142,8 @@ struct CreateWorldRequest {
     name: Option<String>,
     #[serde(default)]
     ai_full_visibility: bool,
+    #[serde(default)]
+    world_difficulty: crate::domain::world::WorldDifficulty,
     generation: Option<WorldGenerationRequest>,
 }
 
@@ -665,6 +667,7 @@ async fn create_player_world(
             request.level_id,
             request.name.unwrap_or_default(),
             request.ai_full_visibility,
+            request.world_difficulty,
             settings,
         )
         .map_err(map_world_error)?;

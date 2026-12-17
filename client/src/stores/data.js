@@ -123,10 +123,10 @@ export function useDataStore() {
     worlds.value = worlds.value.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
   }
 
-  async function createLocal(name, generation) {
+  async function createLocal(name, generation, fullVisibility) {
     const mode = worldMode.value
     if (mode !== 'singleplayer') return
-    await createLocalWorld(mode, name, undefined, undefined, generation)
+    await createLocalWorld(mode, name, undefined, undefined, generation, fullVisibility)
     if (worldMode.value === mode) await loadWorlds()
   }
   async function openTutorial(tutorial) {
