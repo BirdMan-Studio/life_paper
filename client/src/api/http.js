@@ -218,5 +218,5 @@ export const worldMatterApi = {
     if (since !== undefined && since !== null) query.set('since', since)
     return apiRequest(`/worlds/${worldId}/matter?${query}`)
   },
-  history: (worldId, after = 0, limit = 100) => apiRequest(`/worlds/${worldId}/matter/history?${new URLSearchParams({ after, limit })}`),
+  history: (worldId, after = 0, limit = 100, signal) => apiRequest(`/worlds/${worldId}/matter/history?${new URLSearchParams({ after, limit })}`, { signal }),
 }

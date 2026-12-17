@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import * as THREE from 'three'
 import { ZoomIn, ZoomOut, LocateFixed } from 'lucide-vue-next'
 import { useDataStore } from '../stores/data'
@@ -9,14 +9,29 @@ import { createOrganismMesh } from '../rendering/organismThree'
 import { createTerrainMaterial } from '../rendering/terrainMaterial'
 import { createTerrainSampler } from '../rendering/terrain'
 
-const props = defineProps({ replay: Boolean, segment: Object, liveInterval: Number, running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
+import { matterAt } from '../rendering/matter'
+import { regionFor, useMatterLayer } from '../rendering/matterLayer'
+
+const props = defineProps({ worldId: [String, Number], replay: Boolean, replayMatter: Object, segment: Object, liveInterval: Number, running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
 const catalog = useDataStore().allComponents
 const emit = defineEmits(['tile-hover'])
 const host = ref(null)
 const hovered = ref(null)
 const tipAnchor = ref({})
+const tile = shallowRef(null), regions = shallowRef(null)
+const names = { monosaccharide: '单糖', polysaccharide: '多糖', cellulose: '纤维素', water: '水' }
+const mass = n => n > 0 && n < .00001 ? '<0.00001' : Number(n.toFixed(5)).toLocaleString(undefined, { maximumFractionDigits: 5 })
+const soup = computed(() => {
+  const point = tile.value
+  if (!point || !props.worldId || !props.showMatter) return null
+  if (props.replay && !props.replayMatter) return null
+  const region = props.replay ? props.replayMatter : regions.value?.get(regionFor(point.x, point.y).key)
+  if (!region) return { status: region === null ? '同步失败，正在重试' : '同步中…' }
+  const rows = matterAt(point, region)
+  return { rows, estimated: props.replay && !region.complete, total: rows.reduce((sum, [, mg]) => sum + mg, 0) }
+})
 let cursor = null
-function clearHover() { cursor = null; hovered.value = null }
+function clearHover() { cursor = null; hovered.value = null; tile.value = null; emit("tile-hover", null) }
 const storage = computed(() => {
   const item = hovered.value
   if (!item) return null
@@ -60,6 +75,8 @@ onMounted(() => {
   window.addEventListener('resize', resize)
 
   layerGroups = { ground: new THREE.Group(), matter: new THREE.Group(), organism: new THREE.Group() }; scene.add(layerGroups.ground, layerGroups.matter, layerGroups.organism); organismGroup = layerGroups.organism
+  const matterLayer = useMatterLayer(props, tile, camera, layerGroups.matter, requestRender)
+  regions.value = matterLayer.regions
   const map = new THREE.Mesh(new THREE.PlaneGeometry(1, 1))
   layerGroups.ground.add(map)
   disposeScene = () => scene.traverse(node => { node.geometry?.dispose(); node.material?.dispose() })
@@ -81,6 +98,7 @@ onMounted(() => {
   watch(() => props.ground, data => {
     map.material.dispose()
     map.material = createTerrainMaterial(data || {})
+    tile.value = null
     terrainAt = createTerrainSampler(data || {})
     emit('tile-hover', null)
     requestRender()
@@ -89,7 +107,7 @@ onMounted(() => {
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2()
   function pick() {
     hovered.value = null
-    if (!cursor || !props.showOrganisms) return
+    if (!cursor) return
     const r = host.value.getBoundingClientRect()
     const x = cursor.x - r.left, y = cursor.y - r.top
     if (x < 0 || y < 0 || x > r.width || y > r.height) return
@@ -99,6 +117,13 @@ onMounted(() => {
       [topHalf ? "top" : "bottom"]: ((topHalf ? y : r.height-y) + 12) + "px",
       maxWidth: Math.min(320, Math.max(x, r.width-x)-16) + "px"
     }
+    const tx = Math.floor(camera.position.x + (x/r.width - .5) * 2 * camera.right / camera.zoom)
+    const ty = Math.floor(-camera.position.y + (y/r.height - .5) * 2 * camera.top / camera.zoom)
+    if (tile.value?.x !== tx || tile.value?.y !== ty) {
+      tile.value = { x: tx, y: ty, ...terrainAt(tx, ty) }
+      emit('tile-hover', tile.value)
+    }
+    if (!props.showOrganisms) return
     ndc.set((cursor.x-r.left)/r.width*2-1, 1-(cursor.y-r.top)/r.height*2)
     ray.setFromCamera(ndc, camera)
     let node = ray.intersectObjects(organismGroup.children, true)[0]?.object
@@ -177,7 +202,8 @@ onMounted(() => {
       const current = renderer.getSize(drawSize)
       if (current.x !== width || current.y !== height) renderer.setSize(width, height)
       const moving = updateMotion(now)
-      const animate = updateInteriors(now) || moving
+      const ringsMoving = matterLayer.update(now)
+      const animate = updateInteriors(now) || moving || ringsMoving
       lastTime = animate ? now : 0
       renderer.render(scene, camera)
       if (cursor) pick()
@@ -192,6 +218,7 @@ onMounted(() => {
   pointerDown = event => { clearHover(); dragging = true; startX = event.clientX; startY = event.clientY; startCameraX = camera.position.x; startCameraY = camera.position.y; host.value.setPointerCapture(event.pointerId) }
   pointerHover = event => { const rect = host.value.getBoundingClientRect(); const worldX = camera.position.x + (event.clientX - rect.left - rect.width / 2) * (camera.right - camera.left) / camera.zoom / rect.width; const worldY = camera.position.y - (event.clientY - rect.top - rect.height / 2) * (camera.top - camera.bottom) / camera.zoom / rect.height; const x = Math.floor(worldX); const y = Math.floor(-worldY); const info = terrainAt?.(x, y); if (info) emit('tile-hover', { x, y, ...info }) }
   pointerMove = event => {
+    if (!dragging && event.target !== renderer.domElement) { clearHover(); return }
     if (dragging) {
       const rect = host.value.getBoundingClientRect()
       const scaleX = (camera.right - camera.left) / camera.zoom / rect.width
@@ -201,9 +228,15 @@ onMounted(() => {
       requestRender()
     }
     if (!dragging && event.pointerType !== "touch") { cursor = { x:event.clientX, y:event.clientY }; pick() }
-    pointerHover(event)
+    if (!cursor) pointerHover(event)
   }
-  pointerUp = () => { dragging = false }
+  pointerUp = event => {
+    dragging = false
+    if (event.type === 'pointerup' && event.pointerType === 'mouse') {
+      cursor = { x: event.clientX, y: event.clientY }
+      pick()
+    }
+  }
   let homePosition = { x: 0, y: 0 }
   centerOnPosition = position => {
     if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) return
@@ -219,7 +252,7 @@ onMounted(() => {
   wheel = event => { event.preventDefault(); changeZoom(event.deltaY < 0 ? 1.12 : .89) }
   host.value.addEventListener('pointerdown', pointerDown); host.value.addEventListener('pointermove', pointerMove); host.value.addEventListener('pointerup', pointerUp); host.value.addEventListener('pointercancel', pointerUp); host.value.addEventListener('wheel', wheel, { passive: false })
   watch(() => props.running, () => { lastTime = 0; requestRender() })
-  watch([() => props.showOrganisms, () => props.showMatter], () => { applyLayerVisibility(); requestRender() }, { immediate: true })
+  watch([() => props.showOrganisms, () => props.showMatter, () => props.worldId, () => props.replay], () => { applyLayerVisibility(); requestRender() }, { immediate: true })
   // Keep meshes and their local motion through position and storage polling.
   const creatures = new Map()
   watch([() => props.organisms, catalog, () => props.segment, () => props.replay, () => props.running], ([list]) => {
@@ -283,11 +316,23 @@ onBeforeUnmount(() => { cancelAnimationFrame(frame); resizeObserver?.disconnect(
 
 <template>
   <div ref="host" class="world-canvas" @pointerleave="clearHover">
-    <aside v-if="storage" class="storage-tip" :style="tipAnchor" role="tooltip">
+    <aside v-if="storage || soup" class="storage-tip" :style="tipAnchor" role="tooltip">
+      <template v-if="storage">
       <strong>{{ hovered.name || hovered.model?.name || "生物" }}</strong>
       <div>能量：{{ storage.energy }}<template v-if="storage.capacity"> / {{ storage.capacity }}</template> mJ</div>
       <div>物质：<span v-if="!storage.matter.length">空</span><span v-for="[id,n] in storage.matter" :key="id">{{ id }} {{ n.toLocaleString() }} mg </span></div>
       <div>气体：<span v-if="!storage.gas.length">空</span><span v-for="[id,n] in storage.gas" :key="id">{{ id }} {{ n.toLocaleString() }} µL </span></div>
+      </template>
+      <section v-if="soup" :class="{ divided: storage }">
+        <strong>环境余量 · {{ tile.x }}, {{ tile.y }}</strong>
+        <div v-if="soup.status">{{ soup.status }}</div>
+        <template v-else>
+          <div class="mass-row"><b>{{ soup.estimated ? '估算合计' : '合计' }}</b><b>{{ mass(soup.total) }} mg</b></div>
+          <div v-for="[id,n] in soup.rows" :key="id" class="mass-row">
+            <span>{{ names[id] || id }}</span><span>{{ mass(n) }} mg</span>
+          </div>
+        </template>
+      </section>
     </aside>
     <div class="map-controls">
     <div class="map-scale" :style="{ width: `${scaleWidth}px` }"><span>{{ scaleLabel }} px</span></div>
@@ -306,6 +351,8 @@ onBeforeUnmount(() => { cancelAnimationFrame(frame); resizeObserver?.disconnect(
 .world-canvas { position: relative; overflow: hidden; }
 .world-canvas :deep(canvas) { display: block; }
 .storage-tip { position:absolute; width:max-content; z-index:5; pointer-events:none; max-width:min(320px,90%); padding:10px 14px; color:#dcebf4; background:#101d2af2; border:1px solid #476374; border-radius:6px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.mass-row { display:flex; justify-content:space-between; gap:18px; font-variant-numeric:tabular-nums; }
+.divided { margin-top:6px; padding-top:6px; border-top:1px solid #ffffff30; }
 .storage-tip strong { color:#85e2db; }
 .map-controls { position: absolute; right: 12px; bottom: 12px; z-index: 2; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; }
 .map-navigation { display: flex; align-items: center; padding: 3px; gap: 2px; background: rgba(11, 20, 31, .82); color: #e0edf6; border: 1px solid #ffffff26; border-radius: 8px; backdrop-filter: blur(10px); box-shadow: 0 2px 8px #0004; cursor: default; pointer-events: auto; }

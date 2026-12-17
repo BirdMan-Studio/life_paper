@@ -1,18 +1,22 @@
 <script setup>
 import {ref,onBeforeUnmount,onMounted} from 'vue'
 import {Play,Pause,StepBack,StepForward,X} from 'lucide-vue-next'
-import {apiRequest} from '../api/http'
+import { createHistoryCache, restoreMatter, replayMatter, supplementMatter } from '../rendering/replayMatter'
+import {apiRequest, worldMatterApi} from '../api/http'
 const props=defineProps({worldId:String})
 const emit=defineEmits(['frame','close','playing','segment'])
 const first=ref(0), last=ref(0), tick=ref(0), target=ref(0), speed=ref(1)
 const missing=ref(false)
 const playing=ref(false), error=ref(''), loading=ref(false)
 const batchSize = 12
+let matter, matterRequest
+let historyCache
 let timer, scene, ground, duration = 1000
 let batch, pending, generation = 0, segment = null, run = 0
 
 function cancelRequest() {
   generation++
+  matterRequest?.abort()
   pending?.controller.abort()
   pending = null
   loading.value = false
@@ -74,12 +78,24 @@ async function schedule() {
   }
   const progress = segment?.progress ?? 0
   const interval = duration / speed.value
-  segment = { progress, interval, start: performance.now(),
-    next: !missing.value && next?.tick === n && !next.missing && next.scene === scene ? next.organisms : [] }
+  const continuous = !missing.value && next?.tick === n && !next.missing && next.scene === scene
+  const nextMatter = continuous && next.matter ? replayMatter(next, matter) : null
+  segment = { progress, interval, start: performance.now(), nextMatter,
+    next: continuous ? next.organisms : [] }
   emit('segment', segment)
   timer = setTimeout(() => load(n), interval * (1 - progress))
 }
 
+function commitFrame(data, restored) {
+  segment = null
+  tick.value = target.value = data.tick
+  missing.value = !!data.missing
+  matter = restored
+  emit('segment', null)
+  emit('frame', { ground, organisms: data.organisms ?? [], matter })
+}
+
+let checkpoint
 async function load(n) {
   const version = generation
   loading.value = true
@@ -100,11 +116,38 @@ async function load(n) {
       last.value = batch.last
       data = batch.frames[0]
     }
-    segment = null
-    emit('segment', null)
-    tick.value = target.value = data.tick
-    missing.value = !!data.missing
-    if (missing.value) return
+    if (data.missing) return commitFrame(data, null)
+    const controller = new AbortController()
+    matterRequest = controller
+    let restored
+    const readFrames = async (from, count) => {
+        const path = '/worlds/' + props.worldId + '/replay/' + from + '?count=' + count
+        return (await apiRequest(path, { signal: controller.signal })).data?.frames
+    }
+    try {
+      restored = await restoreMatter(data, matter, first.value, readFrames)
+      if (version !== generation) return
+    } catch {
+      if (version !== generation) return
+      restored = replayMatter(data, matter)
+    }
+    if (!data.matter || matter?.tick !== data.tick - 1 || (data.matter?.after != null && matter.cursor !== data.matter.after)) {
+      historyCache ??= createHistoryCache(first.value)
+      restored = await supplementMatter(restored,
+        async (after, limit) => {
+          const { data } = await worldMatterApi.history(props.worldId, after, limit, controller.signal)
+          controller.signal.throwIfAborted()
+          return data
+        },
+        async next => {
+          if (next > last.value) return
+          if (checkpoint?.tick === next) return checkpoint
+          const frame = batch.frames.find(f => f.tick === next) ?? (await readFrames(next, 1))?.[0]
+          if (frame?.tick === next && !controller.signal.aborted) checkpoint = frame
+          return frame
+        }, historyCache)
+      if (version !== generation) return
+    }
     if (scene !== data.scene) {
       scene = data.scene
       ground = batch.scenes[scene]
@@ -116,7 +159,7 @@ async function load(n) {
       }
     }
     duration = data.dt_ms
-    emit('frame', { ground, organisms: data.organisms })
+    commitFrame(data, restored)
   } catch (e) {
     if (version !== generation) return
     pending = null

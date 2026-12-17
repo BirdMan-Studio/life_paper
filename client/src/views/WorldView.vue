@@ -326,13 +326,13 @@ async function addOrganism(initialContents) {
       <div class="world-workspace" :class="{replaying:replayOpen}">
         <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" @frame="displayFrame" @segment="replaySegment=$event" @playing="replayPlaying=$event" @close="closeReplay"/>
         <div class="world-map-panel">
-          <WorldScene ref="worldScene" :replay="replayOpen" :segment="replaySegment" :live-interval="pollInterval" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
+          <WorldScene ref="worldScene" :world-id="selectedWorldId" :replay="replayOpen" :replay-matter="replayFrame?.matter" :segment="replaySegment" :live-interval="pollInterval" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
             <template #controls>
               <details class="map-layer-menu">
                 <summary>图层</summary>
                 <div class="layer-options" role="group" aria-label="地图叠加层">
                   <label><input v-model="showOrganisms" type="checkbox" />生物层</label>
-                  <label><input v-model="showMatter" type="checkbox" />汤层</label>
+                  <label><input v-model="showMatter" type="checkbox" />汤层<span aria-hidden="true">（青圈吸收 · 黄圈排放）</span></label>
                 </div>
               </details>
             </template>
