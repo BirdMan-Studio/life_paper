@@ -3,7 +3,7 @@ import {ref,onBeforeUnmount,onMounted} from 'vue'
 import {Play,Pause,StepBack,StepForward,X} from 'lucide-vue-next'
 import { createHistoryCache, restoreMatter, replayMatter, supplementMatter } from '../rendering/replayMatter'
 import {apiRequest, worldMatterApi} from '../api/http'
-const props=defineProps({worldId:String})
+const props=defineProps({worldId:String, initialTick:{type:Number,default:0}})
 const emit=defineEmits(['frame','close','playing','segment'])
 const first=ref(0), last=ref(0), tick=ref(0), target=ref(0), speed=ref(1)
 const missing=ref(false)
@@ -191,7 +191,7 @@ function clock(n){
   const seconds=Math.floor(n*duration/1000)
   return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':')
 }
-onMounted(()=>load(0))
+onMounted(()=>load(props.initialTick))
 onBeforeUnmount(()=>{run++;clearTimeout(timer);cancelRequest()})
 </script>
 <template>

@@ -12,9 +12,9 @@ import { createTerrainSampler } from '../rendering/terrain'
 import { matterAt } from '../rendering/matter'
 import { regionFor, useMatterLayer } from '../rendering/matterLayer'
 
-const props = defineProps({ worldId: [String, Number], replay: Boolean, replayMatter: Object, segment: Object, liveInterval: Number, running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
+const props = defineProps({ worldId: [String, Number], followId: String, replay: Boolean, replayMatter: Object, segment: Object, liveInterval: Number, running: Boolean, ground: Object, showOrganisms: { type: Boolean, default: true }, showMatter: { type: Boolean, default: true }, organisms: { type: Array, default: () => [] } })
 const catalog = useDataStore().allComponents
-const emit = defineEmits(['tile-hover'])
+const emit = defineEmits(['tile-hover', 'stop-follow'])
 const host = ref(null)
 const hovered = ref(null)
 const tipAnchor = ref({})
@@ -196,12 +196,15 @@ onMounted(() => {
       const magnitude = 10 ** Math.floor(Math.log10(target))
       scaleLabel.value = [5, 2, 1].map(n => n * magnitude).find(n => n <= target) || magnitude
       scaleWidth.value = scaleLabel.value / unitsPerPixel
+      const moving = updateMotion(now)
+      // Sample the interpolated mesh, not the next tick's authoritative position.
+      const tracked = props.followId && creatures.get(props.followId)?.mesh
+      if (tracked) camera.position.set(tracked.position.x, tracked.position.y, camera.position.z)
       map.position.set(camera.position.x, camera.position.y, 0)
       map.scale.set((camera.right - camera.left) / camera.zoom, (camera.top - camera.bottom) / camera.zoom, 1)
       const { width, height } = host.value.getBoundingClientRect()
       const current = renderer.getSize(drawSize)
       if (current.x !== width || current.y !== height) renderer.setSize(width, height)
-      const moving = updateMotion(now)
       const ringsMoving = matterLayer.update(now)
       const animate = updateInteriors(now) || moving || ringsMoving
       lastTime = animate ? now : 0
@@ -220,6 +223,7 @@ onMounted(() => {
   pointerMove = event => {
     if (!dragging && event.target !== renderer.domElement) { clearHover(); return }
     if (dragging) {
+      if (props.followId) emit('stop-follow')
       const rect = host.value.getBoundingClientRect()
       const scaleX = (camera.right - camera.left) / camera.zoom / rect.width
       const scaleY = (camera.top - camera.bottom) / camera.zoom / rect.height
@@ -248,10 +252,11 @@ onMounted(() => {
     requestRender()
   }
   changeZoom = factor => { camera.zoom = Math.min(16, Math.max(MIN_ZOOM, camera.zoom * factor)); camera.updateProjectionMatrix(); requestRender() }
-  resetView = () => { camera.zoom = 1; camera.updateProjectionMatrix(); centerOnPosition(homePosition) }
+  resetView = () => { if (props.followId) emit('stop-follow'); camera.zoom = 1; camera.updateProjectionMatrix(); centerOnPosition(homePosition) }
   wheel = event => { event.preventDefault(); changeZoom(event.deltaY < 0 ? 1.12 : .89) }
   host.value.addEventListener('pointerdown', pointerDown); host.value.addEventListener('pointermove', pointerMove); host.value.addEventListener('pointerup', pointerUp); host.value.addEventListener('pointercancel', pointerUp); host.value.addEventListener('wheel', wheel, { passive: false })
   watch(() => props.running, () => { lastTime = 0; requestRender() })
+  watch(() => props.followId, requestRender)
   watch([() => props.showOrganisms, () => props.showMatter, () => props.worldId, () => props.replay], () => { applyLayerVisibility(); requestRender() }, { immediate: true })
   // Keep meshes and their local motion through position and storage polling.
   const creatures = new Map()

@@ -13,13 +13,19 @@ import SpawnOrganismDialog from '../components/SpawnOrganismDialog.vue'
 import { useI18n } from '../i18n'
 import { terrainTileName } from '../rendering/terrain'
 
-const props = defineProps({ worlds: Array, tutorials: Array, gameServers: Array, worldMode: { type: String, default: 'multiplayer' }, worldReady: { type: Boolean, default: true }, activeWorld: Object, ground: Object, wallet: Object, models: Array, loading: Boolean, createLocalWorld: Function, openTutorial: Function })
+const props = defineProps({ worlds: Array, tutorials: Array, gameServers: Array, worldMode: { type: String, default: 'multiplayer' }, worldReady: { type: Boolean, default: true }, activeWorld: Object, ground: Object, wallet: Object, models: Array, loading: Boolean, createLocalWorld: Function, openTutorial: Function, observerId: String })
 const emit = defineEmits(['select-mode', 'select-tutorial', 'select-world', 'close-world', 'refresh-worlds', 'toggle-world', 'notify'])
 const modes = [{ id: 'singleplayer', label: '单人', icon: HardDrive }, { id: 'multiplayer', label: '多人', icon: Users }, { id: 'tutorial', label: '教程', icon: BookOpen }]
 const { t } = useI18n()
 const selectedWorldId = ref(null)
 const replaySegment = shallowRef(null)
 const replayOpen = ref(false), replayFrame = ref(null), replayPlaying = ref(false)
+const replayStart = ref(0)
+function openReplay(tick = 0) {
+  replayStart.value = tick
+  replayOpen.value = true
+}
+defineExpose({ openReplay })
 const recordedGround = ref(null)
 let sourceGround
 function displayFrame(frame){
@@ -81,6 +87,9 @@ const tileHover = ref(null)
 const hoveredTerrain = computed(() => props.ground?.terrains?.find(item => item.id === tileHover.value?.key))
 const tileVisibility = computed(() => ({ restricted: '视野受限', slightly_restricted: '视野略受限' })[hoveredTerrain.value?.visibility])
 const organisms = ref([])
+const displayedOrganisms = computed(() => replayOpen.value ? (replayFrame.value?.organisms || []) : organisms.value)
+const observed = computed(() => props.observerId && displayedOrganisms.value.find(o => o.id === props.observerId))
+const following = ref(true)
 const addingOrganism = ref(false)
 const vFocus = { mounted: element => element.focus() }
 const spawnModel = ref(null)
@@ -331,9 +340,10 @@ async function addOrganism(initialContents) {
     </template>
     <template v-else>
       <div class="world-workspace" :class="{replaying:replayOpen}">
-        <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" @frame="displayFrame" @segment="replaySegment=$event" @playing="replayPlaying=$event" @close="closeReplay"/>
+        <ReplayBar v-if="replayOpen" :world-id="selectedWorldId" :initial-tick="replayStart" @frame="displayFrame" @segment="replaySegment=$event" @playing="replayPlaying=$event" @close="closeReplay"/>
         <div class="world-map-panel">
-          <WorldScene ref="worldScene" :world-id="selectedWorldId" :replay="replayOpen" :replay-matter="replayFrame?.matter" :segment="replaySegment" :live-interval="pollInterval" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="replayOpen ? (replayFrame?.organisms || []) : organisms" @tile-hover="tileHover = $event">
+          <WorldScene ref="worldScene" :world-id="selectedWorldId" :replay="replayOpen" :replay-matter="replayFrame?.matter" :segment="replaySegment" :live-interval="pollInterval" :running="replayOpen ? replayPlaying : selectedWorld?.status === 'active'" :ground="recordedGround || ground" :show-organisms="showOrganisms" :show-matter="showMatter" :organisms="displayedOrganisms"
+            :follow-id="following ? observed?.id : undefined" @stop-follow="following=false" @tile-hover="tileHover = $event">
             <template #controls>
               <details class="map-layer-menu">
                 <summary>图层</summary>
@@ -350,8 +360,12 @@ async function addOrganism(initialContents) {
           <button class="world-back-btn" aria-describedby="world-back-hint" :disabled="returningToList" @click="showWorldList"><ArrowLeft :size="16" /><span>返回世界列表</span></button>
           <span id="world-back-hint" class="world-back-hint" role="tooltip">返回时会自动暂停模拟</span>
         </div>
-        <button v-if="!replayOpen" class="ghost-btn" @click="replayOpen=true">录像回放</button>
+        <button v-if="!replayOpen" class="ghost-btn" @click="openReplay()">录像回放</button>
         <button v-if="!replayOpen && selectedWorld.status" class="ghost-btn world-pause" :disabled="returningToList" @click="emit('toggle-world')"><Pause v-if="selectedWorld.status === 'active'" :size="14" /><Play v-else :size="14" />{{ selectedWorld.status === 'active' ? t('world.pause') : t('world.resume') }}</button>
+        <button v-if="observed" class="ghost-btn world-pause" :aria-pressed="following" @click="following = !following">
+          <Crosshair :size="14"/>{{ following ? '跟随中' : '跟随' }} · {{ observed.name }}
+          ({{ observed.position.x }}, {{ observed.position.y }}) · {{ observed.component_states[observed.composition.root_body]?.energy_mj }} mJ
+        </button>
       </div>
           <div v-if="tileHover" class="tile-inspector"><b>({{ tileHover.x }}, {{ tileHover.y }}) · {{ terrainTileName(tileHover, hoveredTerrain?.name) }}</b><span>高度 {{ tileHover.height }}%　干湿 {{ tileHover.moisture }}%</span><span>营养 {{ tileHover.nutrients }}%　温度 {{ tileHover.temperature }}%</span><span v-if="tileVisibility">{{ tileVisibility }}</span></div>
         <div v-if="!replayOpen" class="world-overlay world-creature-overlay" :class="{ 'is-open': creaturePanelOpen }">
