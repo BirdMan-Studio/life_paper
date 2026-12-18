@@ -110,15 +110,12 @@ fn pose(organism: &OrganismInstance) -> Isometry<f64> {
     }
 }
 
-fn blocked(world: &World, terrains: &TerrainRegistry, x: i32, y: i32) -> bool {
-    terrains
-        .get(world.terrain_at(MapPosition { x, y }).as_str())
-        .is_none_or(|t| t.blocks_movement)
-}
+mod terrain_cache;
+pub(crate) use terrain_cache::{TerrainPages, TickTerrain};
 
 fn legal(
     world: &World,
-    terrains: &TerrainRegistry,
+    terrain: &mut TickTerrain<'_>,
     shape: &SharedShape,
     p: &Isometry<f64>,
 ) -> bool {
@@ -126,7 +123,7 @@ fn legal(
     let tile = Cuboid::new(vector![0.5, 0.5]);
     for y in (aabb.mins.y.floor() as i32)..=(aabb.maxs.y.floor() as i32) {
         for x in (aabb.mins.x.floor() as i32)..=(aabb.maxs.x.floor() as i32) {
-            if blocked(world, terrains, x, y)
+            if terrain.blocked(world, x, y)
                 && contact(
                     p,
                     shape.as_ref(),
@@ -165,16 +162,20 @@ pub(crate) fn can_place(
     world: &World,
     terrains: &TerrainRegistry,
 ) -> bool {
-    geometry(organism).is_some_and(|g| legal(world, terrains, &g.shape, &pose(organism)))
+    geometry(organism).is_some_and(|g| legal(world, &mut TickTerrain::new(terrains), &g.shape, &pose(organism)))
 }
 
 /// Find a nearby legal origin without changing valid old save positions.
 pub fn place(organism: &mut OrganismInstance, world: &World, terrains: &TerrainRegistry) -> bool {
+    place_cached(organism, world, &mut TickTerrain::new(terrains))
+}
+
+fn place_cached(organism: &mut OrganismInstance, world: &World, terrain: &mut TickTerrain<'_>) -> bool {
     let Some(g) = geometry(organism) else {
         return false;
     };
     let p = pose(organism);
-    if legal(world, terrains, &g.shape, &p) {
+    if legal(world, terrain, &g.shape, &p) {
         return true;
     }
     for radius in (16i32..=256).step_by(16) {
@@ -187,7 +188,7 @@ pub fn place(organism: &mut OrganismInstance, world: &World, terrains: &TerrainR
                     p.translation.vector + vector![f64::from(x), f64::from(y)],
                     p.rotation.angle(),
                 );
-                if legal(world, terrains, &g.shape, &candidate) {
+                if legal(world, terrain, &g.shape, &candidate) {
                     publish(organism, &candidate, Vector::zeros(), 0.0);
                     return true;
                 }
@@ -665,7 +666,7 @@ fn execute_with_matter(
 
 fn damping(
     world: &World,
-    terrains: &TerrainRegistry,
+    terrain: &mut TickTerrain<'_>,
     shape: &SharedShape,
     p: &Isometry<f64>,
 ) -> (f64, f64) {
@@ -679,7 +680,7 @@ fn damping(
             if !shape.contains_point(p, &point![f64::from(x) + 0.5, f64::from(y) + 0.5]) {
                 continue;
             }
-            let Some(t) = terrains.get(world.terrain_at(MapPosition { x, y }).as_str()) else {
+            let Some(t) = terrain.get(world, x, y) else {
                 continue;
             };
             let fallback = match t.id.as_str() {
@@ -706,6 +707,39 @@ fn damping(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScanRect {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+impl ScanRect {
+    // Inclusive bounds. Keep the original row order for collider insertion.
+    fn visit_new(self, previous: Option<Self>, mut visit: impl FnMut(i32, i32)) {
+        for y in self.top..=self.bottom {
+            if let Some(old) = previous
+                && (old.top..=old.bottom).contains(&y)
+                && old.left <= self.right && old.right >= self.left
+            {
+                for x in self.left..old.left {
+                    visit(x, y);
+                }
+                if old.right < self.right {
+                    for x in old.right + 1..=self.right {
+                        visit(x, y);
+                    }
+                }
+            } else {
+                for x in self.left..=self.right {
+                    visit(x, y);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn advance(organism: &mut OrganismInstance, world: &World, terrains: &TerrainRegistry) {
     let mut matter = world.matter.clone();
@@ -718,11 +752,20 @@ pub fn advance_with_matter(
     terrains: &TerrainRegistry,
     matter: &mut crate::domain::world::WorldMatter,
 ) {
+    advance_cached(organism, world, &mut TickTerrain::new(terrains), matter);
+}
+
+pub(crate) fn advance_cached(
+    organism: &mut OrganismInstance,
+    world: &World,
+    terrain: &mut TickTerrain<'_>,
+    matter: &mut crate::domain::world::WorldMatter,
+) {
     let Some(g) = geometry(organism) else {
         return;
     };
-    let drive = execute_with_matter(organism, g.mass.local_com, world, terrains, matter);
-    if !place(organism, world, terrains) {
+    let drive = execute_with_matter(organism, g.mass.local_com, world, terrain.registry, matter);
+    if !place_cached(organism, world, terrain) {
         publish(organism, &pose(organism), Vector::zeros(), 0.0);
         return;
     }
@@ -770,7 +813,7 @@ pub fn advance_with_matter(
         ..Default::default()
     };
     let mut added = HashSet::new();
-    let mut terrain_cache = BTreeMap::new();
+    let mut previous_scan = None;
     for _ in 0..STEPS {
         let body = &mut bodies[handle];
         let rotation = *body.rotation();
@@ -778,7 +821,7 @@ pub fn advance_with_matter(
         body.reset_torques(false);
         body.apply_impulse(rotation * drive.force * DT, true);
         body.apply_torque_impulse(drive.torque * DT, true);
-        let (linear, angular) = damping(world, terrains, &g.shape, body.position());
+        let (linear, angular) = damping(world, terrain, &g.shape, body.position());
         body.set_linvel(
             (body.linvel() * (-linear * DT).exp()).cap_magnitude(MAX_SPEED),
             false,
@@ -793,22 +836,26 @@ pub fn advance_with_matter(
             + MAX_SPEED * DT
             + g.mass.local_com.coords.norm() * MAX_ANGULAR_SPEED * DT
             + 4.0;
-        for y in ((origin.y - reach).floor() as i32)..=((origin.y + reach).ceil() as i32) {
-            for x in ((origin.x - reach).floor() as i32)..=((origin.x + reach).ceil() as i32) {
-                let wall = *terrain_cache
-                    .entry((x, y))
-                    .or_insert_with(|| blocked(world, terrains, x, y));
-                if wall && added.insert((x, y)) {
-                    colliders.insert(
-                        ColliderBuilder::cuboid(0.5, 0.5)
-                            .translation(vector![f64::from(x) + 0.5, f64::from(y) + 0.5])
-                            .friction(0.0)
-                            .restitution(0.0)
-                            .build(),
-                    );
-                }
+        let scan = ScanRect {
+            left: (origin.x - reach).floor() as i32,
+            right: (origin.x + reach).ceil() as i32,
+            top: (origin.y - reach).floor() as i32,
+            bottom: (origin.y + reach).ceil() as i32,
+        };
+        // Static colliders persist across substeps of this body only. On a
+        // reversal, added still deduplicates walls from older rectangles.
+        scan.visit_new(previous_scan, |x, y| {
+            if terrain.blocked(world, x, y) && added.insert((x, y)) {
+                colliders.insert(
+                    ColliderBuilder::cuboid(0.5, 0.5)
+                        .translation(vector![f64::from(x) + 0.5, f64::from(y) + 0.5])
+                        .friction(0.0)
+                        .restitution(0.0)
+                        .build(),
+                );
             }
-        }
+        });
+        previous_scan = Some(scan);
         pipeline.step(
             &Vector::zeros(),
             &params,
@@ -826,7 +873,7 @@ pub fn advance_with_matter(
         );
         // Rapier resolves sliding contacts; reject any residual overlap conservatively.
         let body = &mut bodies[handle];
-        if !legal(world, terrains, &g.shape, body.position()) {
+        if !legal(world, terrain, &g.shape, body.position()) {
             let proposed = *body.position();
             let mut safe = pose(organism);
             let mut velocity = *body.linvel();
@@ -834,7 +881,7 @@ pub fn advance_with_matter(
             for axis in 0..2 {
                 let mut candidate = safe;
                 candidate.translation.vector[axis] = proposed.translation.vector[axis];
-                if legal(world, terrains, &g.shape, &candidate) {
+                if legal(world, terrain, &g.shape, &candidate) {
                     safe = candidate;
                 } else {
                     velocity[axis] = 0.0;
@@ -842,7 +889,7 @@ pub fn advance_with_matter(
             }
             let mut rotated = safe;
             rotated.rotation = proposed.rotation;
-            if legal(world, terrains, &g.shape, &rotated) {
+            if legal(world, terrain, &g.shape, &rotated) {
                 safe = rotated;
             } else {
                 body.set_angvel(0.0, true);
@@ -926,7 +973,7 @@ fn resolved_antenna(
     index: &OrganismSpatialIndex,
     o: &OrganismInstance,
     world: &World,
-    terrains: &TerrainRegistry,
+    terrain: &mut TickTerrain<'_>,
     id: uuid::Uuid,
     pending: Option<[f64; 2]>,
 ) -> Option<[f64; 2]> {
@@ -956,7 +1003,7 @@ fn resolved_antenna(
             let center = vector![f64::from(x)+0.5, f64::from(y)+0.5];
             let delta = center - base.coords;
             if (delta - dir * delta.dot(&dir).clamp(0., requested)).norm_squared() <= 10.30
-                && blocked(world, terrains, x, y) {
+                && terrain.blocked(world, x, y) {
                 limit(&Isometry::new(center, 0.), &tile);
             }
         }
@@ -982,7 +1029,7 @@ fn resolved_antenna(
 }
 
 // Resolve against all final body poses, before publishing the replay frame.
-pub(crate) fn resolve_antennae(world: &mut World, terrains: &TerrainRegistry) {
+pub(crate) fn resolve_antennae(world: &mut World, terrain: &mut TickTerrain<'_>) {
     let index = std::sync::OnceLock::new();
     let mut changes = Vec::new();
     for o in world.organisms.values() {
@@ -990,7 +1037,7 @@ pub(crate) fn resolve_antennae(world: &mut World, terrains: &TerrainRegistry) {
             if part.component.as_str() == "antenna_organ_1" {
                 if let Some(value) = resolved_antenna(
                     index.get_or_init(|| OrganismSpatialIndex::build(world)),
-                    o, world, terrains, part.id, None,
+                    o, world, terrain, part.id, None,
                 ) {
                     changes.push((o.id, part.id, value));
                 }
@@ -1009,6 +1056,20 @@ fn touches(o: &OrganismInstance, shape: &SharedShape) -> bool {
         .is_ok_and(|hit| hit.is_some()))
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+pub(super) struct SenseFields {
+    matter: bool,
+    tiles: bool,
+    organisms: bool,
+}
+
+impl Default for SenseFields {
+    fn default() -> Self {
+        Self { matter: true, tiles: true, organisms: true }
+    }
+}
+
 pub(super) fn sense(
     index: &OrganismSpatialIndex,
     o: &OrganismInstance,
@@ -1016,30 +1077,48 @@ pub(super) fn sense(
     terrains: &TerrainRegistry,
     id: uuid::Uuid,
     pending: Option<[f64; 2]>,
+    fields: SenseFields,
 ) -> Option<serde_json::Value> {
     use serde_json::json;
-    let actual = resolved_antenna(index, o, world, terrains, id, pending)?;
-    let (_, tip) = antenna_points(o,id,Some(actual))?;
-    let mut tiles = Vec::new();
-    let mut matter = BTreeMap::new();
-    for dy in -15..=15 {
-        for dx in -15..=15 {
-            let x = (tip.x.round() as i32).saturating_add(dx);
-            let y = (tip.y.round() as i32).saturating_add(dy);
-            if (f64::from(x)-tip.x).powi(2)+(f64::from(y)-tip.y).powi(2)>225. {continue;}
-            let pos = MapPosition{x,y};
-            for (key,mg) in world.matter.at(world,pos) {
-                *matter.entry(key).or_insert(0.0) += mg;
+    let actual = resolved_antenna(index, o, world, &mut TickTerrain::new(terrains), id, pending)?;
+    let (_, tip) = antenna_points(o, id, Some(actual))?;
+    let mut data = json!({"tip": {"x": tip.x, "y": tip.y}});
+    if fields.matter || fields.tiles {
+        let mut tiles = Vec::new();
+        let mut samples = Vec::with_capacity(if fields.matter { 709 } else { 0 });
+        for dy in -15..=15 {
+            for dx in -15..=15 {
+                let x = (tip.x.round() as i32).saturating_add(dx);
+                let y = (tip.y.round() as i32).saturating_add(dy);
+                if (f64::from(x)-tip.x).powi(2) + (f64::from(y)-tip.y).powi(2) > 225. {
+                    continue;
+                }
+                let pos = MapPosition { x, y };
+                let (terrain, g) = world.terrain_sample(pos);
+                if fields.matter {
+                    samples.push((pos, terrain.as_str() == "grassland", g));
+                }
+                if fields.tiles {
+                    tiles.push(json!({"x":x,"y":y,"terrain":terrain,"height":g.height,
+                        "temperature":g.temperature,"moisture":g.moisture,"nutrients":g.nutrients}));
+                }
             }
-            let g = world.ground_properties(pos);
-            tiles.push(json!({"x":x,"y":y,"terrain":world.terrain_at(pos),"height":g.height,
-                "temperature":g.temperature,"moisture":g.moisture,"nutrients":g.nutrients}));
+        }
+        if fields.matter {
+            data["matter_mg"] = json!(world.matter.sum_samples(&samples));
+        }
+        if fields.tiles {
+            data["tiles"] = serde_json::Value::Array(tiles);
         }
     }
-    let disk = SharedShape::compound(vec![(Isometry::translation(tip.x,tip.y),SharedShape::ball(15.))]);
-    let organisms: Vec<_> = index.nearby(world, tip, tip, 15.).filter(|other|other.id != o.id && touches(other,&disk))
-        .map(|other|json!({"id":other.id,"name":other.name,"position":other.position})).collect();
-    Some(json!({"data":{"tip":{"x":tip.x,"y":tip.y},"matter_mg":matter,"tiles":tiles,"organisms":organisms}}))
+    if fields.organisms {
+        let disk = SharedShape::compound(vec![(Isometry::translation(tip.x, tip.y), SharedShape::ball(15.))]);
+        data["organisms"] = serde_json::Value::Array(index.nearby(world, tip, tip, 15.)
+            .filter(|other| other.id != o.id && touches(other, &disk))
+            .map(|other| json!({"id":other.id,"name":other.name,"position":other.position}))
+            .collect());
+    }
+    Some(json!({"data": data}))
 }
 
 // Contact geometry is independent of any future damage rules.
@@ -1060,6 +1139,29 @@ mod tests {
         create_default_component_registry, create_default_terrain_registry,
         organism_component::ComponentCommand,
     };
+
+    #[test]
+    fn incremental_scan_matches_full_rectangle_difference() {
+        let scan = ScanRect { left: -2, right: 2, top: -3, bottom: 3 };
+        for dx in -6..=6 {
+            for dy in -8..=8 {
+                let old = ScanRect {
+                    left: dx - 2, right: dx + 2, top: dy - 3, bottom: dy + 3,
+                };
+                let mut actual = Vec::new();
+                scan.visit_new(Some(old), |x, y| actual.push((x, y)));
+                let mut expected = Vec::new();
+                for y in -3..=3 {
+                    for x in -2..=2 {
+                        if !(old.left..=old.right).contains(&x) || !(old.top..=old.bottom).contains(&y) {
+                            expected.push((x, y));
+                        }
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     fn creature(offset_x: i32) -> OrganismInstance {
         let registry = create_default_component_registry().unwrap();
@@ -1139,18 +1241,18 @@ mod tests {
         part.placement.position = Some(MapPosition { x: 0, y: -20 });
         part.placement.rotation_mdeg = 270_000;
         let request = [0., 40.];
-        let preview = sense(&OrganismSpatialIndex::build(&world), &o, &world, &terrains, id, Some(request)).unwrap();
+        let preview = sense(&OrganismSpatialIndex::build(&world), &o, &world, &terrains, id, Some(request), SenseFields::default()).unwrap();
         o.component_states.get_mut(&id).unwrap().antenna = Some(request);
         world.organisms.insert(owner, o);
-        resolve_antennae(&mut world, &terrains);
+        resolve_antennae(&mut world, &mut TickTerrain::new(&terrains));
         let o = &world.organisms[&owner];
         let (_, tip) = antenna_points(o, id, None).unwrap();
         assert!((tip.y + 37.5).abs() < 0.02);
         assert!((preview["data"]["tip"]["y"].as_f64().unwrap() - tip.y).abs() < 1e-6);
-        assert_eq!(resolved_antenna(&OrganismSpatialIndex::build(&world), o, &world, &terrains, id, Some([60., 10.])), Some([60., 10.]));
+        assert_eq!(resolved_antenna(&OrganismSpatialIndex::build(&world), o, &world, &mut TickTerrain::new(&terrains), id, Some([60., 10.])), Some([60., 10.]));
         // The body can move independently and push the probe fully in.
         world.organisms.get_mut(&owner).unwrap().position.y = -19;
-        resolve_antennae(&mut world, &terrains);
+        resolve_antennae(&mut world, &mut TickTerrain::new(&terrains));
         assert_eq!(world.organisms[&owner].component_states[&id].antenna, Some([0., 0.]));
     }
 
@@ -1173,7 +1275,7 @@ mod tests {
         world.organisms.insert(other.id, other);
         advance(&mut o, &world, &terrains);
         world.organisms.insert(o.id, o.clone());
-        resolve_antennae(&mut world, &terrains);
+        resolve_antennae(&mut world, &mut TickTerrain::new(&terrains));
         let o = &world.organisms[&o.id];
         let [angle, length] = o.component_states[&id].antenna.unwrap();
         assert_eq!(angle, 30.);
@@ -1743,7 +1845,7 @@ mod tests {
         assert!(m.x < 11.0 && m.y > 5.0, "{m:?}");
         assert!(legal(
             &world,
-            &terrains,
+            &mut TickTerrain::new(&terrains),
             &geometry(&organism).unwrap().shape,
             &pose(&organism)
         ));
@@ -1766,7 +1868,7 @@ mod tests {
         advance(&mut organism, &world, &terrains);
         assert!(legal(
             &world,
-            &terrains,
+            &mut TickTerrain::new(&terrains),
             &geometry(&organism).unwrap().shape,
             &pose(&organism)
         ));

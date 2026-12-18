@@ -5,9 +5,10 @@ use crate::{
         organism::{AiRunMetrics, AiRunReport, OrganismInstance, program_storage},
     },
 };
+use hashlink::LinkedHashMap;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -18,7 +19,7 @@ pub struct AiRuntime {
     pub config: AiConfig,
     gate: Semaphore,
     idle: StdMutex<Vec<super::ai_worker::Worker>>,
-    snapshots: Arc<StdMutex<VecDeque<CachedSnapshot>>>,
+    snapshots: Arc<StdMutex<LinkedHashMap<PathBuf, CachedSnapshot>>>,
     running: Arc<StdMutex<HashSet<PathBuf>>>,
 }
 
@@ -246,7 +247,10 @@ impl AiContext {
             _ => None,
         });
         let index = self.spatial.get_or_init(|| super::dynamics::OrganismSpatialIndex::build(&self.world));
-        super::dynamics::sense(index, &self.organism, &self.world, &self.terrains, id, pending)
+        let Ok(fields) = serde_json::from_value(params.clone()) else {
+            return json!({"error":{"code":"BAD_REQUEST","message":"invalid antenna fields"}});
+        };
+        super::dynamics::sense(index, &self.organism, &self.world, &self.terrains, id, pending, fields)
             .unwrap_or_else(|| json!({"error":{"code":"FORBIDDEN","message":"requires a working antenna"}}))
     }
 
@@ -320,7 +324,6 @@ impl Drop for ProgramSnapshot {
 }
 
 struct CachedSnapshot {
-    source: PathBuf,
     version: String,
     snapshot: Arc<ProgramSnapshot>,
 }
@@ -364,18 +367,18 @@ impl AiRuntime {
             "ai.max_queries must be 1..4096"
         );
         anyhow::ensure!(
-            (1..=16).contains(&config.workers),
-            "ai.workers must be 1..16"
+            (1..=Semaphore::MAX_PERMITS).contains(&config.workers),
+            "ai.workers must be a positive supported concurrency"
         );
         anyhow::ensure!(
-            (1..=64).contains(&config.cache_entries),
-            "ai.cache_entries must be 1..64"
+            (1..=10_000).contains(&config.cache_entries),
+            "ai.cache_entries must be 1..10000"
         );
         Ok(Self {
             gate: Semaphore::new(config.workers),
             config,
             idle: StdMutex::new(Vec::new()),
-            snapshots: Arc::new(StdMutex::new(VecDeque::new())),
+            snapshots: Arc::new(StdMutex::new(LinkedHashMap::new())),
             running: Arc::new(StdMutex::new(HashSet::new())),
         })
     }
@@ -411,28 +414,25 @@ impl AiRuntime {
             let _guard = guard;
             program_storage::ensure_entry(&source)?;
             let version = program_storage::fingerprint(&source)?;
-            let mut cache = cache.lock().unwrap();
-            if let Some(index) = cache
-                .iter()
-                .position(|entry| entry.source == source && entry.version == version)
+            // Keep per-instance isolation and check edits even on warm hits.
+            if let Some(entry) = cache.lock().unwrap().to_back(&source)
+                && entry.version == version
             {
-                let entry = cache.remove(index).unwrap();
-                let result = (entry.snapshot.clone(), version, true);
-                cache.push_back(entry);
-                return Ok::<_, std::io::Error>(result);
+                return Ok::<_, std::io::Error>((entry.snapshot.clone(), version, true));
             }
             let path = std::env::temp_dir().join(format!("life-paper-ai-{}", uuid::Uuid::new_v4()));
             program_storage::clone_program(&source, &path)?;
             let snapshot = Arc::new(ProgramSnapshot(path));
-            cache.retain(|entry| entry.source != source);
-            cache.push_back(CachedSnapshot {
-                source,
+            let mut entries = cache.lock().unwrap();
+            let replaced = entries.insert(source, CachedSnapshot {
                 version: version.clone(),
                 snapshot: snapshot.clone(),
             });
-            while cache.len() > limit {
-                cache.pop_front();
-            }
+            let evicted = (entries.len() > limit).then(|| entries.pop_front());
+            // Snapshot destruction removes a directory. Keep it outside both locks.
+            drop(entries);
+            drop(_guard);
+            drop((replaced, evicted));
             Ok((snapshot, version, false))
         })
         .await??)
@@ -672,6 +672,10 @@ mod tests {
     info = part.识别()
     assert 670 < len(info['tiles']) < 750
     assert 'matter_mg' in info and 'organisms' in info
+    lean = part.identify(tiles=False, organisms=False)
+    assert lean == {k: info[k] for k in ('tip', 'matter_mg')}
+    assert part.识别(matter=False, tiles=False, organisms=False) == {'tip': info['tip']}
+    assert part.identify(matter=False, tiles=False)['organisms'] == info['organisms']
     part.move(60, 2)
     assert info['tip'] != part.identify()['tip']
     try:
@@ -937,6 +941,19 @@ mod tests {
         runtime.shutdown().await;
     }
 
+    #[test]
+    fn large_ai_pool_and_cache_limits() {
+        let runtime = AiRuntime::new(AiConfig { workers: 32, ..Default::default() }).unwrap();
+        assert_eq!(runtime.gate.available_permits(), 32);
+        assert_eq!(runtime.config.cache_entries, 10_000);
+        assert!(runtime.snapshots.lock().unwrap().is_empty());
+        for (workers, cache_entries) in [(0, 8), (1, 0), (1, 10_001)] {
+            assert!(AiRuntime::new(AiConfig {
+                workers, cache_entries, ..Default::default()
+            }).is_err());
+        }
+    }
+
     fn test_runtime(timeout_ms: u64, max_queries: usize, cache_entries: usize) -> AiRuntime {
         AiRuntime::new(AiConfig {
             enabled: true,
@@ -944,6 +961,7 @@ mod tests {
             timeout_ms,
             max_queries,
             cache_entries,
+            workers: 2,
             ..Default::default()
         })
         .unwrap()

@@ -705,7 +705,7 @@
 
 `GET /api/v1/worlds/{world_id}/organisms/{organism_id}/ai`，需登录并拥有世界与实例。
 
-返回 `{ "data": { "enabled": false, "entry_file": "main.py", "entry_function": "main(game)", "timeout_ms": 2000, "max_queries": 256, "workers": 2, "cache_entries": 8, "state": { "calls": 0, "memory": {}, "pending_commands": [], "last_run": null, "history": [] } } }`。`history` 按时间顺序保存最近的运行报告，客户端可轮询该接口追加显示新日志。
+返回 `{ "data": { "enabled": false, "entry_file": "main.py", "entry_function": "main(game)", "timeout_ms": 2000, "max_queries": 256, "workers": 12, "cache_entries": 10000, "state": { "calls": 0, "memory": {}, "pending_commands": [], "last_run": null, "history": [] } } }`。`history` 按时间顺序保存最近的运行报告，客户端可轮询该接口追加显示新日志。
 
 ### 自动执行与运行报告
 

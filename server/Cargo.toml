@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "server"
 
 [dependencies]
+hashlink = "0.10"
 zstd = { version = "0.13", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }

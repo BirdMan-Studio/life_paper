@@ -76,9 +76,15 @@ const RECOVERY: u64 = 10_000;
 
 // Row-major offsets within the bounding square. Adjacent equal cells share a run.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-struct Debit {
+struct LegacyRun {
     start: u32,
     end: u32,
+    #[serde(flatten)]
+    value: Debit,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct Debit {
     natural: MatterAmounts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deposits: Vec<(u64, MatterAmounts)>,
@@ -125,8 +131,12 @@ pub struct MatterRecord {
     // Only old saves have a proportional withdrawal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed_fraction: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    debits: Vec<Debit>,
+    #[serde(
+        default,
+        deserialize_with = "spatial::read_debits",
+        skip_serializing_if = "spatial::Debits::is_empty"
+    )]
+    debits: spatial::Debits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<MatterSource>,
     #[serde(default)]
@@ -147,6 +157,10 @@ pub struct WorldMatter {
     pub ejecta: Vec<EjectaCloud>,
     #[serde(skip)]
     active_records: Vec<usize>,
+    #[serde(skip)]
+    spatial: spatial::Index,
+    #[serde(skip)]
+    clouds: spatial::Clouds,
     #[serde(skip)]
     buckets: Option<active::Active>,
     #[serde(skip)]
@@ -174,8 +188,10 @@ impl From<SavedWorldMatter> for WorldMatter {
         let mut result = Self {
             tick: saved.tick,
             records: saved.records,
+            clouds: spatial::Clouds::build(&saved.ejecta),
             ejecta: saved.ejecta,
             active_records: Vec::new(),
+            spatial: spatial::Index::default(),
             buckets: None,
             journal: saved.journal,
             cursor: saved.cursor,
@@ -209,6 +225,7 @@ impl From<SavedWorldMatter> for WorldMatter {
             .filter(|(_, r)| r.expires_at_tick.is_some_and(|end| end > result.tick))
             .map(|(index, _)| index)
             .collect();
+        result.rebuild_spatial();
         result
     }
 }
@@ -288,7 +305,10 @@ fn baseline(world: &World, position: MapPosition) -> MatterAmounts {
     if world.terrain_at(position).as_str() != "grassland" {
         return BTreeMap::new();
     }
-    let capacity = grass_capacity_mg(world.ground_properties(position));
+    grass_stock(grass_capacity_mg(world.ground_properties(position)))
+}
+
+fn grass_stock(capacity: f64) -> MatterAmounts {
     [
         ("monosaccharide", 0.1),
         ("polysaccharide", 0.3),
@@ -391,8 +411,10 @@ impl WorldMatter {
             withdrawal_recovery_ticks: RECOVERY,
             records,
             ejecta: self
-                .ejecta
-                .iter()
+                .clouds
+                .region(center, radius_px)
+                .into_iter()
+                .map(|i| &self.ejecta[i])
                 .filter(|cloud| {
                     let dx = i128::from(cloud.center().x) - i128::from(center.x);
                     let dy = i128::from(cloud.center().y) - i128::from(center.y);
@@ -457,6 +479,8 @@ impl WorldMatter {
             });
         }
         self.ejecta.retain(|cloud| !cloud.amounts_mg.is_empty());
+        self.clouds = spatial::Clouds::build(&self.ejecta);
+        self.spatial.expire(self.tick);
         if let Some(active) = &mut self.buckets {
             active.expire(self.tick);
             return;
@@ -481,7 +505,7 @@ impl WorldMatter {
                 .tick
                 .saturating_add(recovery_ticks(record.added_mg.values().sum()));
         }
-        for d in &record.debits {
+        for d in record.debits.values() {
             if !d.natural.is_empty() {
                 end = end.max(self.tick.saturating_add(RECOVERY));
             }
@@ -491,6 +515,7 @@ impl WorldMatter {
         }
         record.expires_at_tick = Some(end);
         if end > self.tick {
+            self.spatial.insert(&record);
             if let Some(active) = &mut self.buckets {
                 active.push(&record);
             } else {
@@ -546,20 +571,33 @@ impl WorldMatter {
         record.updated_at_sequence = revision;
         self.active_records.push(self.records.len());
         self.records.push(record);
+        self.rebuild_spatial();
     }
 
     fn stock(&self, world: &World, position: MapPosition) -> Stock {
-        let target = baseline(world, position);
+        self.stock_from(baseline(world, position), self.stock_entries(position))
+    }
+
+    fn stock_from(
+        &self,
+        target: MatterAmounts,
+        records: Vec<(&MatterRecord, Option<&Debit>)>,
+    ) -> Stock {
+        if records.is_empty() {
+            return Stock {
+                natural: target,
+                ..Default::default()
+            };
+        }
         let mut stock = Stock {
             natural: target.clone(),
             ..Default::default()
         };
-        let records = self.nearby_records(position, 0);
         // Old percentages cannot be converted without the original local stock.
         // Treat their remaining contribution as the initial stock until they expire.
         let mut last = None;
         let mut legacy_end = 0;
-        for record in &records {
+        for &(record, _) in &records {
             let Some(fraction) = record.removed_fraction else {
                 break;
             };
@@ -596,7 +634,7 @@ impl WorldMatter {
                 }
             }
         }
-        for record in records {
+        for (record, debit) in records {
             let Some(end) = record.expires_at_tick.filter(|&t| t > self.tick) else {
                 continue;
             };
@@ -611,9 +649,7 @@ impl WorldMatter {
                     RETENTION_PER_TICK.powf(age as f64) / f64::from(record.cell_count),
                 );
             }
-            let key = offset(record.center, record.radius_px, position);
-            let index = record.debits.partition_point(|d| d.end < key);
-            let Some(debit) = record.debits.get(index).filter(|d| d.start <= key) else {
+            let Some(debit) = debit else {
                 continue;
             };
             if age < RECOVERY {
@@ -648,7 +684,8 @@ impl WorldMatter {
     }
 
     fn add_clouds(&self, position: MapPosition, amounts: &mut MatterAmounts) {
-        for cloud in &self.ejecta {
+        for &i in self.clouds.at(position) {
+            let cloud = &self.ejecta[i];
             if cloud.contains(position) {
                 let count = cloud.cell_count() as f64;
                 for (id, mass) in &cloud.amounts_mg {
@@ -666,7 +703,14 @@ impl WorldMatter {
     ) -> Result<AreaMatter, &'static str> {
         let positions = cells(center, radius_px)?;
         let cell_count = positions.len() as u32;
-        let total_mg = self.sum_cells(world, &positions);
+        let samples = positions
+            .iter()
+            .map(|&p| {
+                let (terrain, g) = world.terrain_sample(p);
+                (p, terrain.as_str() == "grassland", g)
+            })
+            .collect::<Vec<_>>();
+        let total_mg = self.sum_samples(&samples);
         let average_mg_per_cell = total_mg
             .iter()
             .map(|(id, amount)| (id.clone(), amount / f64::from(cell_count)))
@@ -678,10 +722,30 @@ impl WorldMatter {
         })
     }
 
-    fn sum_cells(&self, world: &World, positions: &[MapPosition]) -> MatterAmounts {
+    // Preserve the caller's exact footprint and floating-point accumulation order.
+    pub(crate) fn sum_samples(
+        &self,
+        samples: &[(MapPosition, bool, GroundProperties)],
+    ) -> MatterAmounts {
+        let mut batch = spatial::Batch::new(self);
         let mut totals = MatterAmounts::new();
-        for &position in positions {
-            for (id, amount) in self.at(world, position) {
+        let unit = grass_stock(1.);
+        for &(p, grass, g) in samples {
+            let records = batch.entries(p);
+            if records.is_empty() && self.clouds.at(p).is_empty() {
+                if grass {
+                    add_scaled(&mut totals, &unit, grass_capacity_mg(g));
+                }
+                continue;
+            }
+            let target = if grass {
+                grass_stock(grass_capacity_mg(g))
+            } else {
+                MatterAmounts::new()
+            };
+            let mut amounts = self.stock_from(target, records).totals();
+            self.add_clouds(p, &mut amounts);
+            for (id, amount) in amounts {
                 *totals.entry(id).or_default() += amount;
             }
         }
@@ -713,37 +777,26 @@ impl WorldMatter {
     ) -> Result<MatterAmounts, &'static str> {
         let positions = cells(center, radius_px)?;
         let mut totals = MatterAmounts::new();
-        let mut debits: Vec<Debit> = Vec::new();
-        let mut previous_nonempty = false;
+        let mut samples = Vec::with_capacity(positions.len());
+        let mut query = spatial::Batch::new(self);
+        let mut overlaps = BTreeMap::<usize, usize>::new();
         for &position in &positions {
-            let stock = self.stock(world, position);
+            let stock = self.stock_from(baseline(world, position), query.entries(position));
             add_scaled(&mut totals, &stock.natural, 1.0);
             for batch in stock.deposits.values() {
                 add_scaled(&mut totals, batch, 1.0);
             }
-            self.add_clouds(position, &mut totals);
-            if stock.natural.is_empty() && stock.deposits.is_empty() {
-                previous_nonempty = false;
-                continue;
+            for &i in self.clouds.at(position) {
+                let cloud = &self.ejecta[i];
+                if cloud.contains(position) {
+                    *overlaps.entry(i).or_default() += 1;
+                    let count = cloud.cell_count() as f64;
+                    for (id, amount) in &cloud.amounts_mg {
+                        *totals.entry(id.clone()).or_default() += amount / count;
+                    }
+                }
             }
-            let index = offset(center, radius_px, position);
-            let deposits = stock.deposits.into_iter().collect::<Vec<_>>();
-            if previous_nonempty
-                && let Some(last) = debits.last_mut()
-                && last.natural == stock.natural
-                && last.deposits == deposits
-            {
-                // Off-circle gaps are never queried for this record.
-                last.end = index;
-            } else {
-                debits.push(Debit {
-                    start: index,
-                    end: index,
-                    natural: stock.natural,
-                    deposits,
-                });
-            }
-            previous_nonempty = true;
+            samples.push(stock);
         }
         let total: f64 = totals.values().sum();
         let requested_mg = limit(total);
@@ -754,7 +807,8 @@ impl WorldMatter {
             return Ok(BTreeMap::new());
         }
         let fraction = (requested_mg / total).min(1.0);
-        for d in &mut debits {
+        let mut debits = self.spatial.encode(center, radius_px, &positions, samples);
+        for d in debits.new_values_mut() {
             for mass in d.natural.values_mut() {
                 *mass *= fraction;
             }
@@ -770,21 +824,20 @@ impl WorldMatter {
             .collect();
         // Static records affect static stock only. Withdraw the same fraction of
         // each cloud's overlapping cells separately to avoid replaying it twice.
-        for cloud in &mut self.ejecta {
-            let overlap = positions
-                .iter()
-                .filter(|&&position| cloud.contains(position))
-                .count();
-            if overlap == 0 {
-                continue;
-            }
+        let mut removed_any = false;
+        for (i, overlap) in overlaps {
+            let cloud = &mut self.ejecta[i];
             let removed = fraction * overlap as f64 / cloud.cell_count() as f64;
             for mass in cloud.amounts_mg.values_mut() {
                 *mass *= 1.0 - removed;
             }
             cloud.amounts_mg.retain(|_, mass| *mass > 0.0);
+            removed_any |= cloud.amounts_mg.is_empty();
         }
-        self.ejecta.retain(|cloud| !cloud.amounts_mg.is_empty());
+        if removed_any {
+            self.ejecta.retain(|cloud| !cloud.amounts_mg.is_empty());
+            self.clouds = spatial::Clouds::build(&self.ejecta);
+        }
         self.push(MatterRecord {
             original_sequence: 0,
             launch: None,
@@ -853,13 +906,14 @@ impl WorldMatter {
             absorbed_mg: BTreeMap::new(),
             added_mg: cloud.amounts_mg.clone(),
             removed_fraction: None,
-            debits: vec![],
+            debits: Default::default(),
             source: Some(source),
             expires_at_tick: Some(self.tick),
             updated_at_sequence: self.cursor,
             gas_absorbed_ul: BTreeMap::new(),
             gas_added_ul: BTreeMap::new(),
         });
+        self.clouds.insert(self.ejecta.len(), &cloud);
         self.ejecta.push(cloud);
         Ok(())
     }
@@ -889,7 +943,7 @@ impl WorldMatter {
             absorbed_mg: BTreeMap::new(),
             added_mg: amounts,
             removed_fraction: None,
-            debits: vec![],
+            debits: Default::default(),
             source,
             expires_at_tick: None,
             updated_at_sequence: 0,
@@ -924,7 +978,7 @@ impl WorldMatter {
             absorbed_mg: BTreeMap::new(),
             added_mg: BTreeMap::new(),
             removed_fraction: None,
-            debits: vec![],
+            debits: Default::default(),
             source: Some(source),
             expires_at_tick: Some(self.tick),
             updated_at_sequence: self.cursor,
@@ -955,6 +1009,70 @@ mod tests {
         MatterSource {
             organism_id: Uuid::new_v4(),
             component_id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn batch_and_cloud_index_match_full_scan_after_motion_absorption_and_reload() {
+        let world = flat("grassland");
+        let mut matter = WorldMatter::default();
+        let p = MapPosition { x: -16, y: 16 };
+        let mass = || [(ElementId::new("water").unwrap(), 5.)].into();
+        matter.deposit(p, 4, mass(), None).unwrap();
+        matter.absorb(&world, p, 2, 1., None).unwrap();
+        for (x, v) in [(-17., 1.), (-14., -2.), (-40., 23.), (10000., 0.)] {
+            matter.eject([x, 16.], [v, 0.], mass(), source()).unwrap();
+        }
+        for step in 0..8 {
+            if step == 3 {
+                matter = serde_json::from_slice(&serde_json::to_vec(&matter).unwrap()).unwrap();
+            }
+            let mut expected = MatterAmounts::new();
+            for point in cells(p, 15).unwrap() {
+                let mut at = matter.stock(&world, point).totals();
+                for cloud in &matter.ejecta {
+                    if cloud.contains(point) {
+                        for (id, m) in &cloud.amounts_mg {
+                            *at.entry(id.clone()).or_default() += m / cloud.cell_count() as f64;
+                        }
+                    }
+                }
+                assert_eq!(matter.at(&world, point), at);
+                for (k, m) in at {
+                    *expected.entry(k).or_default() += m;
+                }
+            }
+            assert_eq!(matter.area(&world, p, 15).unwrap().total_mg, expected);
+            assert_eq!(
+                matter.sync(p, 15, None).unwrap().ejecta.len(),
+                matter
+                    .ejecta
+                    .iter()
+                    .filter(|c| {
+                        let a = c.center();
+                        (a.x - p.x).pow(2) + (a.y - p.y).pow(2) <= (15 + c.radius() as i32).pow(2)
+                    })
+                    .count()
+            );
+            if step == 4 {
+                let before = matter.area(&world, p, 15).unwrap().total_mg;
+                // Absorption sums separate batches; area queries sum totals per cell.
+                let taken = matter.absorb(&world, p, 15, 1e8, None).unwrap();
+                assert_eq!(taken.len(), before.len());
+                for (id, mass) in before {
+                    close(taken[&id], mass);
+                }
+                assert_eq!(matter.ejecta.len(), 1);
+                assert_eq!(
+                    matter
+                        .sync(MapPosition { x: 10000, y: 16 }, 2, None)
+                        .unwrap()
+                        .ejecta
+                        .len(),
+                    1
+                );
+            }
+            matter.advance_tick();
         }
     }
 
@@ -1506,15 +1624,670 @@ mod tests {
     }
 
     #[test]
-    fn identical_cells_share_one_run_without_filling_a_depleted_hole() {
+    fn identical_cells_share_one_value_without_filling_a_depleted_hole() {
         let world = flat("grassland");
         let p = MapPosition::default();
         let mut m = WorldMatter::default();
         m.absorb(&world, p, 0, 0.4, None).unwrap();
         m.absorb(&world, p, 5, 16., None).unwrap();
-        assert_eq!(m.records[1].debits.len(), 2);
+        assert_eq!(m.records[1].debits.values().count(), 1);
         m.tick = 5000;
         close(total(&m.at(&world, p)), 0.2);
         close(total(&m.at(&world, MapPosition { x: 1, y: 0 })), 0.3);
+    }
+}
+
+// Fine tiles index stock only; journal buckets remain the persistence and sync unit.
+mod spatial {
+    //! Fine-grained, derived lookup for stock reads. The durable ledger remains authoritative.
+    //! An event owns its cuts by value: retiring the cutter must not change a later withdrawal.
+    use super::*;
+    use std::{collections::BTreeSet, sync::Arc};
+
+    type Tile = (i32, i32);
+    const SIDE: i32 = 16;
+    fn tile(p: MapPosition) -> Tile {
+        (p.x.div_euclid(SIDE), p.y.div_euclid(SIDE))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub(super) struct Disk {
+        p: MapPosition,
+        r: u32,
+    }
+    impl Disk {
+        fn contains(self, p: MapPosition) -> bool {
+            let x = self.p.x.abs_diff(p.x);
+            let y = self.p.y.abs_diff(p.y);
+            x <= self.r && y <= self.r && x * x + y * y <= self.r * self.r
+        }
+        fn tiles(self) -> impl Iterator<Item = Tile> {
+            let r = self.r as i32;
+            let range = move |x: i32| {
+                x.saturating_sub(r).div_euclid(SIDE)..=x.saturating_add(r).div_euclid(SIDE)
+            };
+            range(self.p.x).flat_map(move |x| range(self.p.y).map(move |y| (x, y)))
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+    pub(super) struct Mask {
+        origin: MapPosition,
+        width: u32,
+        height: u32,
+        bits: Box<[u8]>,
+        run: usize,
+    }
+    impl Mask {
+        fn new(run: usize, points: Vec<MapPosition>) -> Self {
+            let x = points.iter().map(|p| p.x).min().unwrap();
+            let y = points.iter().map(|p| p.y).min().unwrap();
+            let width = points.iter().map(|p| p.x.abs_diff(x)).max().unwrap() + 1;
+            let height = points.iter().map(|p| p.y.abs_diff(y)).max().unwrap() + 1;
+            let mut bits = vec![0u8; (width * height).div_ceil(8) as usize];
+            for p in points {
+                let i = p.y.abs_diff(y) * width + p.x.abs_diff(x);
+                bits[(i / 8) as usize] |= 1 << (i % 8);
+            }
+            Self {
+                origin: MapPosition { x, y },
+                width,
+                height,
+                bits: bits.into_boxed_slice(),
+                run,
+            }
+        }
+        fn contains(&self, p: MapPosition) -> bool {
+            let x = p.x.wrapping_sub(self.origin.x) as u32;
+            let y = p.y.wrapping_sub(self.origin.y) as u32;
+            if x >= self.width || y >= self.height {
+                return false;
+            }
+            let i = y * self.width + x;
+            self.bits[(i / 8) as usize] & (1 << (i % 8)) != 0
+        }
+    }
+
+    // A, A∩B, A−B and, with a third disk, the four possible B/C membership classes.
+    // Entries refer to the event-local palette. No links to other frames or buckets.
+    #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(super) enum Coverage {
+        Disk(Option<usize>),
+        Geometry {
+            cuts: Vec<Disk>,
+            runs: [Option<usize>; 4],
+        },
+        Cropped(Vec<Mask>),
+    }
+    fn class(cuts: &[Disk], p: MapPosition) -> usize {
+        cuts.iter()
+            .enumerate()
+            .fold(0, |v, (i, c)| v | ((c.contains(p) as usize) << i))
+    }
+    // The old array remains readable. A versioned object cannot be mistaken for
+    // a missing debit by an old server. Both replay paths and live sync use this type.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum Debits {
+        Legacy(Vec<LegacyRun>),
+        Stamp {
+            stamp_v1: Coverage,
+            values: Vec<Debit>,
+        },
+    }
+    pub(super) fn read_debits<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Debits, D::Error> {
+        let debits = Debits::deserialize(de)?;
+        if let Debits::Stamp { stamp_v1, values } = &debits {
+            let bound = 2 * MAX_RADIUS_PX + 1;
+            let valid = match stamp_v1 {
+                Coverage::Disk(i) => *i == Some(0) && values.len() == 1,
+                Coverage::Geometry { cuts, runs } => {
+                    (1..=2).contains(&cuts.len())
+                        && cuts.iter().all(|c| c.r <= MAX_RADIUS_PX)
+                        && runs.iter().flatten().all(|&i| i < values.len())
+                }
+                Coverage::Cropped(masks) => {
+                    masks.len() == values.len()
+                        && masks.iter().enumerate().all(|(i, m)| {
+                            m.run == i
+                                && (1..=bound).contains(&m.width)
+                                && (1..=bound).contains(&m.height)
+                                && m.bits.len() == (m.width * m.height).div_ceil(8) as usize
+                        })
+                }
+            };
+            if !valid || values.is_empty() {
+                return Err(serde::de::Error::custom("invalid matter stamp"));
+            }
+        }
+        Ok(debits)
+    }
+    impl Default for Debits {
+        fn default() -> Self {
+            Self::Legacy(vec![])
+        }
+    }
+    impl Debits {
+        pub(super) fn is_empty(&self) -> bool {
+            matches!(self, Self::Legacy(v) if v.is_empty())
+        }
+        pub(super) fn values(&self) -> impl Iterator<Item = &Debit> {
+            let (old, new): (&[LegacyRun], &[Debit]) = match self {
+                Self::Legacy(v) => (v, &[]),
+                Self::Stamp { values, .. } => (&[], values),
+            };
+            old.iter().map(|r| &r.value).chain(new)
+        }
+        pub(super) fn new_values_mut(&mut self) -> &mut [Debit] {
+            match self {
+                Self::Stamp { values, .. } => values,
+                Self::Legacy(_) => &mut [],
+            }
+        }
+        fn at(&self, r: &MatterRecord, p: MapPosition) -> Option<&Debit> {
+            match self {
+                Self::Legacy(v) => {
+                    let k = offset(r.center, r.radius_px, p);
+                    let i = v.partition_point(|d| d.end < k);
+                    v.get(i).filter(|d| d.start <= k).map(|d| &d.value)
+                }
+                Self::Stamp { stamp_v1, values } => values.get(stamp_v1.run(p)?),
+            }
+        }
+        #[cfg(test)]
+        fn shape(&self) -> &Coverage {
+            let Self::Stamp { stamp_v1, .. } = self else {
+                panic!("expected stamp")
+            };
+            stamp_v1
+        }
+    }
+
+    impl Index {
+        pub(super) fn encode(
+            &self,
+            center: MapPosition,
+            radius_px: u32,
+            positions: &[MapPosition],
+            samples: Vec<Stock>,
+        ) -> Debits {
+            // Assign one value per distinct combination of actual masses and deposit
+            // deadlines. The empty class is explicit, never a debit of zero stock.
+            let mut ids = BTreeMap::new();
+            let mut values = vec![];
+            let mut groups: Vec<Vec<MapPosition>> = vec![];
+            let mut mapping = Vec::with_capacity(positions.len());
+            for (&p, stock) in positions.iter().zip(&samples) {
+                if stock.natural.is_empty() && stock.deposits.is_empty() {
+                    mapping.push(None);
+                    continue;
+                }
+                let mut key: Vec<_> = stock
+                    .natural
+                    .iter()
+                    .map(|(id, m)| (None, id, m.to_bits()))
+                    .collect();
+                for (end, batch) in &stock.deposits {
+                    key.extend(batch.iter().map(|(id, m)| (Some(*end), id, m.to_bits())));
+                }
+                let i = *ids.entry(key).or_insert_with(|| {
+                    let i = values.len();
+                    values.push(Debit {
+                        natural: stock.natural.clone(),
+                        deposits: stock
+                            .deposits
+                            .iter()
+                            .map(|(&t, b)| (t, b.clone()))
+                            .collect(),
+                    });
+                    groups.push(vec![]);
+                    i
+                });
+                groups[i].push(p);
+                mapping.push(Some(i));
+            }
+            if values.is_empty() {
+                return Debits::default();
+            }
+            let stamp_v1 = if groups[0].len() == positions.len() {
+                Coverage::Disk(Some(0))
+            } else {
+                let cuts = self.cutters(Disk {
+                    p: center,
+                    r: radius_px,
+                });
+                let mut classes = [None; 4];
+                let exact = positions
+                    .iter()
+                    .zip(mapping)
+                    .all(|(&p, run)| *classes[class(&cuts, p)].get_or_insert(run) == run);
+                if exact {
+                    Coverage::Geometry {
+                        cuts,
+                        runs: classes.map(Option::flatten),
+                    }
+                } else {
+                    Coverage::Cropped(
+                        groups
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| Mask::new(i, p))
+                            .collect(),
+                    )
+                }
+            };
+            Debits::Stamp { stamp_v1, values }
+        }
+    }
+    impl Coverage {
+        fn run(&self, p: MapPosition) -> Option<usize> {
+            match self {
+                Self::Disk(i) => *i,
+                Self::Geometry { cuts, runs } => runs[class(cuts, p)],
+                Self::Cropped(ms) => ms.iter().find(|m| m.contains(p)).map(|m| m.run),
+            }
+        }
+    }
+    #[derive(Debug, PartialEq)]
+    struct Stamp {
+        disk: Disk,
+        seq: u64,
+        end: u64,
+    }
+
+    #[derive(Clone, Default, Debug, PartialEq)]
+    struct Bucket {
+        stamps: Vec<Arc<Stamp>>,
+        next: u64,
+    }
+
+    #[derive(Clone, Default, Debug, PartialEq)]
+    pub(super) struct Index {
+        tiles: BTreeMap<Tile, Arc<Bucket>>,
+        expiry: BTreeSet<(u64, Tile)>,
+        fallback: bool,
+    }
+    impl Index {
+        fn cutters(&self, disk: Disk) -> Vec<Disk> {
+            let mut cuts = vec![];
+            {
+                // Cutter choice only affects compression, never correctness. Verify every
+                // in-circle point before accepting a geometry table, including empty holes.
+                'find: for k in disk.tiles() {
+                    let Some(b) = self.tiles.get(&k) else {
+                        continue;
+                    };
+                    for s in b.stamps.iter().rev() {
+                        let c = s.disk;
+                        if c != disk
+                            && !cuts.contains(&c)
+                            && (Disk {
+                                p: c.p,
+                                r: c.r + disk.r,
+                            })
+                            .contains(disk.p)
+                        {
+                            cuts.push(c);
+                            if cuts.len() == 2 {
+                                break 'find;
+                            }
+                        }
+                    }
+                }
+            }
+
+            cuts
+        }
+        pub(super) fn insert(&mut self, r: &MatterRecord) {
+            let Some(end) = r.expires_at_tick else { return };
+            if self.fallback {
+                return;
+            }
+            if r.radius_px > MAX_RADIUS_PX {
+                self.fallback = true;
+                return;
+            }
+            let disk = Disk {
+                p: r.center,
+                r: r.radius_px,
+            };
+            let stamp = Arc::new(Stamp {
+                disk,
+                seq: r.original_sequence,
+                end,
+            });
+            for k in disk.tiles() {
+                let b = Arc::make_mut(self.tiles.entry(k).or_default());
+                if b.stamps.is_empty() || end < b.next {
+                    self.expiry.remove(&(b.next, k));
+                    b.next = end;
+                    self.expiry.insert((end, k));
+                }
+                b.stamps.push(stamp.clone());
+            }
+        }
+        pub(super) fn expire(&mut self, tick: u64) {
+            while let Some(&(end, k)) = self.expiry.first() {
+                if end > tick {
+                    break;
+                }
+                self.expiry.pop_first();
+                let b = Arc::make_mut(self.tiles.get_mut(&k).unwrap());
+                b.stamps.retain(|s| s.end > tick);
+                if let Some(next) = b.stamps.iter().map(|s| s.end).min() {
+                    b.next = next;
+                    self.expiry.insert((next, k));
+                } else {
+                    self.tiles.remove(&k);
+                }
+            }
+        }
+    }
+
+    // Index bounds into every covered tile, then check the exact circle.
+    #[derive(Clone, Default, Debug, PartialEq)]
+    pub(super) struct Clouds(BTreeMap<Tile, Vec<usize>>);
+    impl Clouds {
+        pub(super) fn build(clouds: &[EjectaCloud]) -> Self {
+            let mut result = Self::default();
+            for (i, c) in clouds.iter().enumerate() {
+                result.insert(i, c)
+            }
+            result
+        }
+        pub(super) fn insert(&mut self, i: usize, c: &EjectaCloud) {
+            let disk = Disk {
+                p: c.center(),
+                r: c.radius().min(MAX_RADIUS_PX),
+            };
+            for k in disk.tiles() {
+                self.0.entry(k).or_default().push(i)
+            }
+        }
+        pub(super) fn at(&self, p: MapPosition) -> &[usize] {
+            self.0.get(&tile(p)).map(Vec::as_slice).unwrap_or_default()
+        }
+        pub(super) fn region(&self, p: MapPosition, r: u32) -> BTreeSet<usize> {
+            (Disk { p, r })
+                .tiles()
+                .filter_map(|k| self.0.get(&k))
+                .flatten()
+                .copied()
+                .collect()
+        }
+    }
+
+    // Resolve the ledger references once per visited tile, not once per point.
+    pub(super) struct Batch<'a> {
+        matter: &'a WorldMatter,
+        tiles: BTreeMap<Tile, Vec<(Disk, &'a MatterRecord)>>,
+    }
+    impl<'a> Batch<'a> {
+        pub(super) fn new(matter: &'a WorldMatter) -> Self {
+            Self {
+                matter,
+                tiles: BTreeMap::new(),
+            }
+        }
+        pub(super) fn entries(
+            &mut self,
+            p: MapPosition,
+        ) -> Vec<(&'a MatterRecord, Option<&'a Debit>)> {
+            let m = self.matter;
+            if m.spatial.fallback {
+                return m.stock_entries(p);
+            }
+            let k = tile(p);
+            self.tiles
+                .entry(k)
+                .or_insert_with(|| {
+                    let Some(bucket) = m.spatial.tiles.get(&k) else {
+                        return vec![];
+                    };
+                    bucket
+                        .stamps
+                        .iter()
+                        .map(|s| (s.disk, m.resolve(s)))
+                        .collect()
+                })
+                .iter()
+                .filter(|(disk, _)| disk.contains(p))
+                .map(|&(_, r)| (r, r.debits.at(r, p)))
+                .collect()
+        }
+    }
+
+    impl WorldMatter {
+        fn resolve(&self, s: &Stamp) -> &MatterRecord {
+            let records = if let Some(active) = &self.buckets {
+                active.buckets[&active::key(s.disk.p)].as_slice()
+            } else {
+                &self.records
+            };
+            let i = records
+                .binary_search_by_key(&s.seq, |r| r.original_sequence)
+                .expect("active stamp has a ledger record");
+            &records[i]
+        }
+        pub(super) fn rebuild_spatial(&mut self) {
+            let mut index = Index::default();
+            let mut records: Vec<_> = if let Some(active) = &self.buckets {
+                active.buckets.values().flat_map(|b| b.iter()).collect()
+            } else {
+                self.active_records
+                    .iter()
+                    .map(|&i| &self.records[i])
+                    .collect()
+            };
+            if self.buckets.is_none()
+                && !self
+                    .records
+                    .windows(2)
+                    .all(|w| w[0].original_sequence < w[1].original_sequence)
+            {
+                index.fallback = true;
+            }
+            records.sort_unstable_by_key(|r| r.original_sequence);
+            for r in records {
+                index.insert(r)
+            }
+            self.spatial = index;
+        }
+
+        pub(super) fn stock_entries(&self, p: MapPosition) -> Vec<(&MatterRecord, Option<&Debit>)> {
+            if self.spatial.fallback {
+                return self
+                    .nearby_records(p, 0)
+                    .into_iter()
+                    .map(|r| (r, r.debits.at(r, p)))
+                    .collect();
+            }
+            let Some(b) = self.spatial.tiles.get(&tile(p)) else {
+                return vec![];
+            };
+            b.stamps
+                .iter()
+                .filter(|s| s.disk.contains(p))
+                .map(|s| {
+                    let r = self.resolve(s);
+                    (r, r.debits.at(r, p))
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::domain::{WorldGeneratorEditor, create_default_terrain_registry};
+
+        fn world() -> World {
+            WorldGeneratorEditor::new(&create_default_terrain_registry().unwrap(), "grassland")
+                .unwrap()
+                .build()
+        }
+
+        fn check(m: &WorldMatter, w: &World, p: MapPosition, r: u32) {
+            assert!(!m.spatial.fallback);
+            let mut old = m.clone();
+            old.spatial.fallback = true;
+            for point in cells(p, r).unwrap() {
+                assert_eq!(m.at(w, point), old.at(w, point), "{point:?}");
+            }
+        }
+
+        #[test]
+        fn simple_cut_survives_cutter_expiry_and_index_rebuild() {
+            let w = world();
+            let mut m = WorldMatter::default();
+            let p = MapPosition { x: -1, y: -16 };
+            m.absorb(&w, p, 2, 3., None).unwrap();
+            m.advance_tick();
+            let q = MapPosition { x: 1, y: -16 };
+            m.absorb(&w, q, 3, 5., None).unwrap();
+            assert!(matches!(
+                m.records[0].debits.shape(),
+                Coverage::Disk(Some(0))
+            ));
+            assert!(matches!(
+                m.records[1].debits.shape(),
+                Coverage::Geometry { .. }
+            ));
+            check(&m, &w, q, 6);
+            let before = m.clone();
+            m.tick = RECOVERY - 1;
+            m.advance_tick();
+            assert_eq!(m.spatial.tiles[&tile(q)].stamps.len(), 1);
+            assert_eq!(before.spatial.tiles[&tile(q)].stamps.len(), 2);
+            check(&m, &w, q, 6);
+            let mut rebuilt = m.clone();
+            rebuilt.rebuild_spatial();
+            for z in cells(q, 6).unwrap() {
+                assert_eq!(m.at(&w, z), rebuilt.at(&w, z))
+            }
+            m.advance_tick();
+            assert!(m.spatial.tiles.is_empty() && m.spatial.expiry.is_empty());
+        }
+
+        #[test]
+        fn complex_holes_use_cropped_masks_and_do_not_pay_twice() {
+            let w = world();
+            let mut m = WorldMatter::default();
+            let p = MapPosition { x: -16, y: 16 };
+            for x in [-19, -16, -13] {
+                m.absorb(&w, MapPosition { x, y: 16 }, 0, 100., None)
+                    .unwrap();
+            }
+            m.absorb(&w, p, 5, 1., None).unwrap();
+            let last = m.records.last().unwrap().debits.shape();
+            let Coverage::Cropped(masks) = last else {
+                panic!("expected irregular coverage")
+            };
+            assert!(!masks.is_empty());
+            assert!(last.run(p).is_none());
+            assert!(last.run(MapPosition { x: -15, y: 16 }).is_some());
+            check(&m, &w, p, 8);
+            let one = Mask::new(0, vec![p]);
+            assert_eq!((one.width, one.height, one.bits.len()), (1, 1, 1));
+            assert!(one.contains(p) && !one.contains(MapPosition { x: -15, y: 16 }));
+        }
+
+        #[test]
+        fn mixed_batches_negative_tiles_and_restart_match_ledger() {
+            let w = world();
+            let mut m = WorldMatter::default();
+            let mut old = WorldMatter::default();
+            old.spatial.fallback = true;
+            let center = MapPosition { x: -1000, y: -16 };
+            for k in 0..40 {
+                let p = MapPosition {
+                    x: center.x + (k * 7) % 13 - 6,
+                    y: center.y + (k * 11) % 17 - 8,
+                };
+                if k % 5 == 0 {
+                    for v in [&mut m, &mut old] {
+                        v.deposit(p, 3, [(ElementId::new("water").unwrap(), 4.)].into(), None)
+                            .unwrap();
+                    }
+                }
+                assert_eq!(
+                    m.absorb(&w, p, 5, 7., None).unwrap(),
+                    old.absorb(&w, p, 5, 7., None).unwrap()
+                );
+                m.advance_tick();
+                old.advance_tick();
+            }
+            // Without an index there are no cutter hints: the same cells may
+            // be encoded as masks instead of geometry. Compare their contents.
+            assert_eq!(m.records.len(), old.records.len());
+            for (a, b) in m.records.iter().zip(&old.records) {
+                for p in cells(a.center, a.radius_px).unwrap() {
+                    assert_eq!(a.debits.at(a, p), b.debits.at(b, p));
+                }
+            }
+            check(&m, &w, center, 16);
+            let data = serde_json::to_value(&m).unwrap();
+            assert!(data.get("spatial").is_none());
+            let loaded: WorldMatter = serde_json::from_value(data).unwrap();
+            assert_eq!(loaded.records, m.records);
+            check(&loaded, &w, center, 16);
+        }
+
+        #[test]
+        fn legacy_run_and_new_stamps_coexist_and_reject_bad_indices() {
+            let w = world();
+            let mut m = WorldMatter::default();
+            let p = MapPosition::default();
+            m.absorb(&w, p, 0, 0.2, None).unwrap();
+            let mut data = serde_json::to_value(&m).unwrap();
+            let debits = &mut data["records"][0]["debits"];
+            assert_eq!(debits["stamp_v1"]["disk"], 0);
+            let mut legacy = debits["values"][0].clone();
+            legacy["start"] = 0.into();
+            legacy["end"] = 0.into();
+            *debits = serde_json::json!([legacy]);
+            let mut loaded: WorldMatter = serde_json::from_value(data).unwrap();
+            assert_eq!(loaded.at(&w, p), m.at(&w, p));
+            loaded.absorb(&w, p, 1, 0.3, None).unwrap();
+            let mut data = serde_json::to_value(&loaded).unwrap();
+            assert!(data["records"][0]["debits"].is_array());
+            assert!(data["records"][1]["debits"]["stamp_v1"]["geometry"].is_object());
+            data["records"][1]["debits"]["stamp_v1"]["geometry"]["runs"][0] = 999.into();
+            assert!(serde_json::from_value::<WorldMatter>(data).is_err());
+        }
+
+        #[test]
+        fn max_radius_across_tiles_at_world_edge() {
+            let w = world();
+            let mut m = WorldMatter::default();
+            let p = MapPosition {
+                x: i32::MAX,
+                y: i32::MIN,
+            };
+            m.deposit(
+                p,
+                MAX_RADIUS_PX,
+                [(ElementId::new("water").unwrap(), 4.)].into(),
+                None,
+            )
+            .unwrap();
+            for dx in [0, 1, 15, 16, 32, 63, 64, 65] {
+                let q = MapPosition {
+                    x: p.x - dx,
+                    y: p.y,
+                };
+                assert_eq!(m.stock_entries(q).len(), usize::from(dx <= 64));
+            }
+            check(
+                &m,
+                &w,
+                MapPosition {
+                    x: p.x - 64,
+                    y: p.y,
+                },
+                2,
+            );
+        }
     }
 }

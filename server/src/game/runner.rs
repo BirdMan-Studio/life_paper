@@ -42,7 +42,10 @@ pub async fn run(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Activation still uses the poll; running worlds have precise timers.
+        let wake = ticks.values().filter(|t| t.finished).map(|t| t.next_tick).min();
         tokio::select! {
+            _ = async { if let Some(at) = wake { tokio::time::sleep_until(at).await; } }, if wake.is_some() => {},
             _ = poll.tick() => {},
             Some(result) = jobs.join_next_with_id(), if !jobs.is_empty() => {
                 let task_id = match result {
@@ -71,27 +74,6 @@ pub async fn run(
             }
         }
 
-        for (&id, tick) in &mut ticks {
-            if tick.running == 0
-                && tick.pending.is_empty()
-                && !tick.committing
-                && !tick.finished
-                && Instant::now() >= tick.next_tick
-            {
-                tick.committing = true;
-                let worlds = worlds.clone();
-                let snapshot = tick.snapshot.clone();
-                let results = std::mem::take(&mut tick.results);
-                commits.spawn(async move {
-                    match tokio::task::spawn_blocking(move || worlds.commit_tick(id, &snapshot, results)).await {
-                        Ok(Ok(_)) => {},
-                        result => tracing::warn!(target: "game", ?result, %id, "failed to commit world tick"),
-                    }
-                    id
-                });
-            }
-        }
-
         // Each world owns its tick barrier; a slow world cannot delay another
         // world's next tick. Pending work stays as IDs rather than spawned tasks.
         for metadata in worlds.active_worlds() {
@@ -102,6 +84,8 @@ pub async fn run(
             {
                 continue;
             }
+            // Anchor to this actual start, so overruns never cause catch-up bursts.
+            let started = Instant::now();
             let Some(snapshot) = metadata.world() else {
                 continue;
             };
@@ -125,7 +109,7 @@ pub async fn run(
                     snapshot,
                     pending,
                     running: 0,
-                    next_tick: Instant::now() + TICK_INTERVAL,
+                    next_tick: started + TICK_INTERVAL,
                     results: Vec::new(),
                     committing: false,
                     finished: false,
@@ -145,6 +129,28 @@ pub async fn run(
             }
             true
         });
+
+        // Submit immediately, including worlds that started without AI work.
+        // Only the next start waits for the deadline, never the commit.
+        for (&id, tick) in &mut ticks {
+            if tick.running == 0
+                && tick.pending.is_empty()
+                && !tick.committing
+                && !tick.finished
+            {
+                tick.committing = true;
+                let worlds = worlds.clone();
+                let snapshot = tick.snapshot.clone();
+                let results = std::mem::take(&mut tick.results);
+                commits.spawn(async move {
+                    match tokio::task::spawn_blocking(move || worlds.commit_tick(id, &snapshot, results)).await {
+                        Ok(Ok(_)) => {},
+                        result => tracing::warn!(target: "game", ?result, %id, "failed to commit world tick"),
+                    }
+                    id
+                });
+            }
+        }
 
         // Round-robin worlds so a large organism list cannot monopolize the pool.
         while jobs.len() < runtime.config.workers {
@@ -212,6 +218,37 @@ mod tests {
         config::AiConfig,
         domain::{BiologicalOrganism, OrganismProgramId, organism::OrganismInstance},
     };
+
+    #[tokio::test]
+    async fn empty_world_commits_immediately_then_waits_for_the_next_start() {
+        let worlds = Arc::new(WorldDirectory::new(Arc::new(
+            crate::domain::create_default_terrain_registry().unwrap(),
+        )));
+        let world = worlds.create_player_world(7, "empty", "empty").unwrap();
+        let runtime = Arc::new(AiRuntime::new(AiConfig::default()).unwrap());
+        let started = Instant::now();
+        let task = tokio::spawn(run(
+            worlds, runtime.clone(),
+            Arc::new(crate::domain::create_default_element_registry().unwrap()),
+            Arc::new(std::env::temp_dir()),
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
+        for tick in 1..=2 {
+            tokio::time::timeout(Duration::from_millis(1500), async {
+                while world.world().unwrap().tick < tick {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            if tick == 1 {
+                assert!(started.elapsed() < TICK_INTERVAL);
+            } else {
+                assert!(started.elapsed() >= TICK_INTERVAL);
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        runtime.shutdown().await;
+    }
 
     #[tokio::test]
     async fn slow_world_does_not_block_fast_world() {

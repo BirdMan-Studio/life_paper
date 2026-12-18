@@ -424,6 +424,9 @@ impl WorldMatter {
             tick: u64,
             after: u64,
             cursor: u64,
+            retention_per_tick: f64,
+            withdrawal_recovery_ticks: u64,
+            restored_epsilon_mg: f64,
             events: &'a [MatterRecord],
             ejecta: &'a [EjectaCloud],
         }
@@ -431,6 +434,9 @@ impl WorldMatter {
             tick: self.tick,
             after: journal.tick_start_cursor,
             cursor: self.cursor,
+            retention_per_tick: super::RETENTION_PER_TICK,
+            withdrawal_recovery_ticks: super::RECOVERY,
+            restored_epsilon_mg: super::RESTORED_EPSILON_MG,
             events: &self.records,
             ejecta: &self.ejecta,
         }
@@ -441,6 +447,7 @@ impl WorldMatter {
         self.records
             .retain(|r| r.expires_at_tick.is_some_and(|t| t > self.tick));
         self.active_records = (0..self.records.len()).collect();
+        self.rebuild_spatial();
         self.committed_len = self.records.len();
     }
 
@@ -503,6 +510,7 @@ impl WorldMatter {
         }
         if let Some(manifest) = &journal.active {
             self.buckets = Some(manifest.load(root, tick, cursor)?);
+            self.rebuild_spatial();
             self.journal = Some(journal);
             return Ok(());
         }

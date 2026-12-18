@@ -132,3 +132,65 @@ assert.equal(reads, 1)
 const atSplit = await supplementMatter(replayMatter({ tick: 50 }, beforeSplit), readSplit, null, splitCache)
 assert.equal(atSplit.records.length, 201)
 assert.equal(reads, 2)
+
+// stamp_v1: mixed-era playback, negative tiles, independent cuts and byte boundaries.
+const shapeRecord = (seq, shape, values, extra = {}) => ({
+  ...record, original_sequence: seq, sequence: seq,
+  center: { x: -16, y: -16 }, radius_px: 5, cell_count: 81,
+  debits: { stamp_v1: shape, values }, ...extra,
+})
+const val = n => ({ natural: { cellulose: n } })
+const disc = shapeRecord(1, { disk: 0 }, [val(.1)])
+const cut = shapeRecord(2, { geometry: {
+  cuts: [{ p: { x: -16, y: -16 }, r: 2 }, { p: { x: -15, y: -16 }, r: 1 }],
+  runs: [0, 1, null, null],
+} }, [val(.2), val(.3)])
+const masked = shapeRecord(3, { cropped: [
+  { origin: { x: -20, y: -16 }, width: 9, height: 1, bits: [1, 1], run: 0 },
+  { origin: { x: -16, y: -16 }, width: 1, height: 1, bits: [1], run: 1 },
+] }, [val(.05), val(.25)], { tick: 102 })
+const distant = Array.from({length: 40}, (_, i) => ({
+  ...disc, center: { x: 1024 + i, y: 0 }, sequence: i + 4, original_sequence: i + 4,
+}))
+const stampFrames = [
+  { tick: 101, matter_base: [disc, cut], matter: { after: 1, cursor: 2, events: [cut] } },
+  { tick: 102, matter: { after: 2, cursor: 43, events: [masked, ...distant] } },
+]
+const indexed = mergeRegion(null, { ...data, tick: 102, ejecta: [], records: [disc, cut, masked, ...distant] })
+const stampSeek = await restoreMatter(stampFrames[1], null, 101, () => [stampFrames[0]])
+const supplemented = await supplementMatter(replayMatter(stampFrames[1], null),
+  async () => ({ tick: 102, records: [disc, cut] }))
+const near = x => ({ ...tile, x, y: -16 })
+for (const state of [indexed, stampSeek, supplemented]) {
+  const mass = x => stock(near(x), state).cellulose
+  const left = 1 - 102 / 10000
+  assert.ok(Math.abs(mass(-16) - (.6 - .1 * left - .25)) < 1e-9)
+  assert.ok(Math.abs(mass(-18) - (.6 - .4 * left)) < 1e-9)
+  for (const x of [-20, -12]) assert.ok(Math.abs(mass(x) - (.6 - .3 * left - .05)) < 1e-9)
+  assert.equal(mass(-22), .6)
+}
+const custom = replayMatter({ tick: 5000, matter_base: [disc], matter: { withdrawal_recovery_ticks: 5000 } }, null)
+assert.equal(stock(near(-16), custom).cellulose, .6)
+const added = { ...disc, debits: undefined, added_mg: { water: 81 } }
+const taken = shapeRecord(2, {disk: 0}, [{natural: {}, deposits: [[10000, {water: .2}]]}])
+const mixed = replayMatter({ tick: 1, matter_base: [added, taken], matter: { retention_per_tick: .5 } }, null)
+assert.equal(stock(near(-16), mixed).water, .4)
+
+// One large baseline, three delta pages, expiry, and a discontinuous cursor.
+const many = Array.from({ length: 5000 }, (_, i) =>
+  ({ ...disc, original_sequence: i + 1, sequence: i + 1, center: { x: -i, y: -16 }, expires_at_tick: i % 2 ? 110 : 9999 }))
+const timeline = Array.from({ length: 61 }, (_, i) => ({
+  tick: 101 + i, matter_base: i ? undefined : many,
+  matter: { after: 4999 + i, cursor: 5000 + i, events: i
+    ? [{ ...masked, original_sequence: 5000 + i, tick: 101 + i }] : [many.at(-1)],
+    ejecta: i === 60 ? data.ejecta : [] },
+}))
+const jump = () => restoreMatter(timeline.at(-1), null, 1, (from, count) =>
+  timeline.slice(from - 101, from - 101 + count))
+const jumped = await jump()
+assert.equal(jumped.records.length, 2560)
+assert.deepEqual(jumped, timeline.reduce((state, frame) => replayMatter(frame, state), null))
+timeline[45].matter.after = 0xBAD
+const broken = await jump()
+assert.equal(broken.complete, false)
+assert.equal(broken.records.length, 16)

@@ -20,5 +20,6 @@ enabled = false
 python = "python"
 timeout_ms = 2000
 max_queries = 256
-workers = 2
-cache_entries = 8
+# Omit workers to use all logical CPUs available to the server.
+# workers = 4
+cache_entries = 10000

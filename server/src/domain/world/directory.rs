@@ -39,6 +39,7 @@ pub struct WorldInstance {
     is_tutorial: bool,
     world: Mutex<Option<Arc<World>>>,
     status: Mutex<WorldStatus>,
+    terrain_pages: Mutex<crate::game::dynamics::TerrainPages>,
 }
 
 impl WorldInstance {
@@ -52,6 +53,7 @@ impl WorldInstance {
 
     pub fn pause(&self) {
         *self.status.lock().expect("world status lock poisoned") = WorldStatus::Paused;
+        *self.terrain_pages.lock().expect("terrain cache poisoned") = Default::default();
     }
 
     pub fn resume(&self) {
@@ -177,6 +179,7 @@ impl WorldDirectory {
                 is_tutorial,
                 world: Mutex::new(None),
                 status: Mutex::new(WorldStatus::Paused),
+                terrain_pages: Mutex::default(),
             });
             if is_tutorial {
                 persisted_state
@@ -639,15 +642,19 @@ impl WorldDirectory {
         }
         let mut matter = std::mem::take(&mut updated.matter);
         matter.advance_tick();
+        let mut pages = world.terrain_pages.lock().expect("terrain cache poisoned");
+        let mut terrain = crate::game::dynamics::TickTerrain::cached(&self.terrains, &mut pages, snapshot);
         for organism in updated.organisms.values_mut() {
-            crate::game::dynamics::advance_with_matter(
+            crate::game::dynamics::advance_cached(
                 organism,
                 snapshot,
-                &self.terrains,
+                &mut terrain,
                 &mut matter,
             );
         }
-        crate::game::dynamics::resolve_antennae(&mut updated, &self.terrains);
+        crate::game::dynamics::resolve_antennae(&mut updated, &mut terrain);
+        drop(terrain);
+        drop(pages);
         updated.matter = matter;
         updated.tick = updated.tick.saturating_add(1);
         crate::tutorial::observe_tick(snapshot, &mut updated);
@@ -766,6 +773,7 @@ impl WorldDirectory {
             is_tutorial,
             world: Mutex::new(Some(Arc::new(generate_basic_world(terrains)?))),
             status: Mutex::new(WorldStatus::Active),
+            terrain_pages: Mutex::default(),
         });
         if is_tutorial {
             state

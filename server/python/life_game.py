@@ -101,8 +101,12 @@ class AntennaControl:
         self._query("component_command", {"component_id": self.id, "method": "move_antenna",
                                          "angle_deg": angle, "length_px": length})
 
-    def identify(self):
-        return self._query("identify", {"component_id": self.id})
+    def identify(self, *, matter=True, tiles=True, organisms=True):
+        """Always return tip; omit unrequested matter_mg, tiles or organisms."""
+        if not all(type(flag) is bool for flag in (matter, tiles, organisms)):
+            raise TypeError("matter, tiles and organisms must be bool")
+        return self._query("identify", {"component_id": self.id, "matter": matter,
+                                        "tiles": tiles, "organisms": organisms})
 
     移动 = move
     识别 = identify

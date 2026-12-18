@@ -13,7 +13,10 @@ export function replayMatter(frame, previous) {
     tick: frame.tick, cursor: m.cursor ?? (contiguous ? previous.cursor : undefined), ejecta: m.ejecta ?? [], records,
     historyIndex: contiguous && !base ? previous.historyIndex : 0,
     reset: !!base, complete: !!base || m.after === 0 || (contiguous && !!frame.matter && previous.complete),
-    retention_per_tick: .999, withdrawal_recovery_ticks: 10000, restored_epsilon_mg: .000001,
+    // Frames carry their own stock rules. V3 frames before stamp_v1 used fixed defaults.
+    retention_per_tick: m.retention_per_tick ?? .999,
+    withdrawal_recovery_ticks: m.withdrawal_recovery_ticks ?? 10000,
+    restored_epsilon_mg: m.restored_epsilon_mg ?? .000001,
   })
 }
 
@@ -31,6 +34,31 @@ export async function restoreMatter(frame, previous, first, read) {
     history.unshift(...rows.map(({ tick, matter, matter_base, missing }) => ({ tick, matter, matter_base, missing })))
     if (rows.some(row => row.matter_base || row.missing || row.matter?.after === 0)) break
     end = from
+  }
+  // Immutable events allow one merge for the target tick instead of copying and
+  // sorting thousands of active stamps for every intermediate frame. Only do
+  // this for a verified continuous chain; a gap must never import future stock.
+  const chain = [...history, frame]
+  let baseIndex = chain.length - 1
+  while (baseIndex >= 0) {
+    const row = chain[baseIndex]
+    const base = row.matter_base ?? row.matter?.records
+    if (row.missing || !row.matter) break
+    if (base || row.matter.after === 0) {
+      const active = (base ?? row.matter.events ?? []).slice()
+      for (let i = baseIndex + 1; i < chain.length; i++)
+        for (const event of chain[i].matter.events) active.push(event)
+      if (active.every(event => event.original_sequence || event.sequence)) {
+        const result = replayMatter({ ...frame, matter_base: active }, null)
+        // The target is a delta, not itself a new segment boundary.
+        return { ...result, reset: false }
+      }
+      break
+    }
+    const prior = chain[baseIndex - 1]
+    if (!Array.isArray(row.matter.events) || !prior?.matter ||
+        prior.tick + 1 !== row.tick || prior.matter.cursor !== row.matter.after) break
+    baseIndex--
   }
   return replayMatter(frame, history.reduce((state, row) => replayMatter(row, state), null))
 }

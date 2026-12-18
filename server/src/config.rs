@@ -40,8 +40,8 @@ impl Default for AiConfig {
             python: "python".into(),
             timeout_ms: 2000,
             max_queries: 256,
-            workers: 2,
-            cache_entries: 8,
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            cache_entries: 10_000,
         }
     }
 }
@@ -81,8 +81,9 @@ enabled = false
 python = "python"
 timeout_ms = 2000
 max_queries = 256
-workers = 2
-cache_entries = 8
+# Omit workers to use all logical CPUs available to the server.
+# workers = 4
+cache_entries = 10000
 
 # ===== PostgreSQL 配置 =====
 [postgres]
@@ -198,6 +199,13 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.python, "python");
         assert_eq!(config.timeout_ms, 2000);
+        assert_eq!(config.workers, std::thread::available_parallelism().map_or(1, |n| n.get()));
+        assert_eq!(config.cache_entries, 10_000);
+        let explicit: AiConfig = toml::from_str("workers = 32\ncache_entries = 256").unwrap();
+        assert_eq!((explicit.workers, explicit.cache_entries), (32, 256));
+        let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(template.ai.workers, config.workers);
+        assert_eq!(template.ai.cache_entries, config.cache_entries);
         let value: toml::Value = toml::from_str(DEFAULT_CONFIG).unwrap();
         let mut value = value;
         value.as_table_mut().unwrap().remove("ai");

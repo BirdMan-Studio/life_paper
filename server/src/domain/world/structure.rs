@@ -517,6 +517,15 @@ impl World {
     }
 
     pub fn terrain_at(&self, position: MapPosition) -> &TerrainId {
+        self.classify_at(position, None)
+    }
+
+    pub(crate) fn terrain_sample(&self, position: MapPosition) -> (&TerrainId, GroundProperties) {
+        let properties = self.ground_properties(position);
+        (self.classify_at(position, Some(properties)), properties)
+    }
+
+    fn classify_at(&self, position: MapPosition, sampled: Option<GroundProperties>) -> &TerrainId {
         if let Some(terrain) = self
             .terrain_layers
             .iter()
@@ -535,11 +544,11 @@ impl World {
             {
                 return &self.default_terrain;
             }
-            return ground.config.classify(GroundProperties {
+            return ground.config.classify(sampled.unwrap_or_else(|| GroundProperties {
                 height: ground.sample(position, 0),
                 moisture: ground.sample(position, 1),
                 ..GroundProperties::default()
-            });
+            }));
         }
         &self.default_terrain
     }

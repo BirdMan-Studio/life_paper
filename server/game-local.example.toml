@@ -11,3 +11,6 @@ token = "REPLACE_WITH_A_RANDOM_TOKEN_AT_LEAST_32_CHARACTERS"
 [ai]
 enabled = false
 python = "python"
+# Omit workers to use all logical CPUs available to the server.
+# workers = 4
+cache_entries = 10000

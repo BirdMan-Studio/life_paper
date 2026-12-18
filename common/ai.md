@@ -12,6 +12,16 @@ def main(game):
 
 每次调用重新加载已保存的实例代码及其辅助模块，模块全局变量不会跨调用保留。使用 `game.memory` 保存长期记忆。支持在同一代码目录中创建模块并使用 `import brain` 等标准导入。
 
+## 触角按需探测
+
+触角的 `identify(*, matter=True, tiles=True, organisms=True)`（别名 `识别`）始终返回碰撞约束后的尖端位置 `tip`。默认返回与旧程序一致。三个布尔开关分别控制 `matter_mg`（探测范围内的物质合计）、`tiles`（逐像素地形详情）和 `organisms`（附近生物）。关闭的字段不会出现在结果中，也不会执行对应的数据收集。只查尖端时仍会进行必要的碰撞检测。
+
+```python
+antenna = next(p for p in game.me.components.values() if p.component == "antenna_organ_1")
+sample = antenna.identify(tiles=False, organisms=False)
+food = sample["matter_mg"].get("cellulose", 0)
+```
+
 ## game.me
 
 当前生物实例的操作入口，支持属性访问与字典索引。读取状态得到调用开始时的只读快照，组件方法用于提交控制输出。
@@ -147,13 +157,15 @@ enabled = true
 python = "python"
 timeout_ms = 2000
 max_queries = 256
-workers = 2
-cache_entries = 8
+# workers = 4  # 取消注释可固定为 4 个进程
+cache_entries = 10000
 ```
 
 `python` 可填写解释器绝对路径，不能包含额外命令行参数。Windows 路径可用 TOML 单引号，例如 `python = 'C:\Python312\python.exe'`。`timeout_ms` 范围 50～60000；`max_queries` 范围 1～4096。
 
-`workers` 控制常驻进程数与最大并发数，范围 1～16，默认 2；启动时预热。`cache_entries` 控制服务端代码快照缓存和每个进程的编译缓存条目数，范围 1～64，默认 8；按最近使用淘汰。旧配置不添加这两项也可继续使用。
+`workers` 控制常驻 Python 进程数与最大并发数。省略时取服务器进程可用的逻辑 CPU 数（检测失败用 1），显式填写正整数则按配置启动，不再限制为 16。启用 AI 后会预热整个进程池。已有配置若写了 `workers = 2`，想切换为自动模式，请删除或注释该行并重启。
+
+`cache_entries` 范围 1～10000，默认 10000。服务端按实例路径索引代码快照，每个 Python 进程独立缓存编译结果，分别按最近使用顺序淘汰。容量按需使用，不预先加载 10000 份程序。快照占用临时目录空间，编译缓存的总内存用量会随进程数和程序数量增长。旧配置显式填写的较小容量仍然生效。
 
 保存实例代码后，世界模拟会在每 tick 自动调用 AI；暂停时停止执行。状态和日志通过 `GET /api/v1/worlds/{world_id}/organisms/{organism_id}/ai` 获取，客户端可从世界生物列表查看日志。接口与响应见 [HTTP API](api.md)。
 

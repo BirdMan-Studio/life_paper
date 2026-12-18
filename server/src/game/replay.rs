@@ -90,7 +90,7 @@ fn block_path(root: &Path, key: &str) -> io::Result<PathBuf> {
 
 fn store_base(
     root: &Path,
-    rows: &[serde_json::Value],
+    rows: &[&MatterRecord],
     tick: u64,
     last: &mut BTreeMap<String, u64>,
 ) -> io::Result<Vec<String>> {
@@ -98,7 +98,8 @@ fn store_base(
     if !rows.is_empty() {
         fs::create_dir_all(root.join("baselines"))?;
     }
-    let bucket = |v: &serde_json::Value| v["original_sequence"].as_u64().unwrap_or(0) / 128;
+    // Serialize typed events directly: do not materialize a JSON tree per mask byte.
+    let bucket = |v: &&MatterRecord| v.original_sequence / 128;
     for group in rows.chunk_by(|a,b| bucket(a) == bucket(b)) {
         let bytes = serde_json::to_vec(group)?;
         let key = format!("{:x}", Sha256::digest(&bytes));
@@ -595,9 +596,7 @@ fn stage_at(
             || manifest.event_end.is_empty()
         {
             world.matter.replay_base().map(|records| {
-                let rows = records.into_iter().map(serde_json::to_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                store_base(&root, &rows, tick, &mut manifest.baseline_last_tick)
+                store_base(&root, &records, tick, &mut manifest.baseline_last_tick)
             }).transpose()?
         } else {
             None
@@ -672,9 +671,15 @@ mod tests {
     fn baseline_blocks_reuse_and_integrity() {
         let root = std::env::temp_dir().join(format!("blocks-{}", Uuid::new_v4()));
         let mut last = BTreeMap::new();
-        let mut rows = vec![json!({"original_sequence":1}),json!({"original_sequence":130})];
+        let mut m = WorldMatter::default();
+        for _ in 0..3 {
+            m.deposit(MapPosition::default(), 0, [(ElementId::new("water").unwrap(), 1.)].into(), None).unwrap();
+        }
+        m.records[1].original_sequence = 130;
+        m.records[2].original_sequence = 131;
+        let mut rows = vec![&m.records[0], &m.records[1]];
         let a = store_base(&root, &rows, 1, &mut last).unwrap();
-        rows.push(json!({"original_sequence":131}));
+        rows.push(&m.records[2]);
         let b = store_base(&root, &rows, 101, &mut last).unwrap();
         assert_eq!(last.len(), 3);
         assert_eq!(a[0], b[0]);
@@ -686,6 +691,54 @@ mod tests {
         fs::copy(block_path(&root,&a[0]).unwrap(),block_path(&root,&a[1]).unwrap()).unwrap();
         assert!(expand_base(&root,&mut json!({"matter_base_refs":a})).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamps_reach_frame_delta_baseline_sync_and_history() {
+        let base = std::env::temp_dir().join(format!("stamp-replay-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let dir = base.join(id.to_string());
+        let root = recording_path(&base, id);
+        let mut w = generate_basic_world(&create_default_terrain_registry().unwrap()).unwrap();
+        let p = MapPosition { x: -16, y: 0 };
+        let mut m = WorldMatter::default();
+        m.tick = 99;
+        m.deposit(p, 5, [(ElementId::new("water").unwrap(), 81.)].into(), None).unwrap();
+        for tick in 99..=101 {
+            w.tick = tick;
+            if tick == 100 {
+                for x in [-19, -16, -13] {
+                    m.absorb(&w, MapPosition { x, y: 0 }, 0, 100., None).unwrap();
+                }
+                m.absorb(&w, p, 5, 1., None).unwrap();
+            }
+            w.matter = m;
+            w.matter.stage_active(&dir.join("matter")).unwrap();
+            stage_at(&base, id, &w, Utc::now()).unwrap();
+            fs::write(dir.join("world.json"), json!({"world":{"tick":tick}}).to_string()).unwrap();
+            recover(&root, id).unwrap();
+            m = std::mem::take(&mut w.matter);
+            m.finish_frame();
+            if tick < 101 { m.advance_tick(); }
+        }
+        let delta = playback(&base, id, 7, 100).unwrap();
+        let key = playback(&base, id, 7, 101).unwrap();
+        let event = &delta["matter"]["events"][3];
+        assert!(event["debits"]["stamp_v1"]["cropped"].is_array());
+        assert_eq!(delta["matter"]["withdrawal_recovery_ticks"], 10000);
+        assert_eq!(event, &key["matter_base"][4]);
+        let history = m.history(4, 1).unwrap();
+        let sync = m.sync(p, 5, Some(4)).unwrap();
+        assert_eq!(*event, json!(history.records[0].record));
+        assert_eq!(*event, json!(sync.records[0].record));
+        let loaded: WorldMatter = serde_json::from_value(json!({
+            "tick":101,"records":key["matter_base"]
+        })).unwrap();
+        for x in -21..=-11 {
+            let pos = MapPosition { x, y: 0 };
+            assert_eq!(m.at(&w, pos), loaded.at(&w, pos));
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
