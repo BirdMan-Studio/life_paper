@@ -165,7 +165,7 @@ async fn delete_account(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let model_ids: Vec<_> = state
         .organism_models
         .list_for_user(session.user_id)

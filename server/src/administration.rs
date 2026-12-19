@@ -494,7 +494,7 @@ async fn save_model(state: &AppState, id: Option<Uuid>, body: Value) -> Result<V
     )
     .map_err(ApiError::BadRequest)?;
     let composition = serde_json::to_value(model).map_err(|_| ApiError::Internal)?;
-    let _guard = state.organism_model_storage_lock.lock().await;
+    let _guard = state.organism_model_storage_lock.write().await;
     if create {
         let folder = state.organism_model_storage.join(id.to_string());
         tokio::fs::create_dir(&folder).await.map_err(io_error)?;
@@ -555,7 +555,7 @@ async fn delete_record(
     State(state): State<AppState>,
     Path((kind, id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let _guard = state.organism_model_storage_lock.lock().await;
+    let _guard = state.organism_model_storage_lock.write().await;
     let model_ids = match kind.as_str() {
         "users" => {
             let user_id = id.parse::<i64>().map_err(|_| ApiError::NotFound)?;
@@ -852,7 +852,7 @@ async fn game_delete_world(
         .game
         .organism_model_storage_lock
         .clone()
-        .lock_owned()
+        .write_owned()
         .await;
     tokio::task::spawn_blocking(move || {
         if !state.game.worlds.admin_delete(id).map_err(io_error)? {
@@ -950,7 +950,7 @@ mod tests {
             organism_models: crate::db::OrganismModelRepository::new(pool.clone()),
             organism_model_storage: Arc::new(root.join("models")),
             organism_instance_storage: Arc::new(root.join("instances")),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
             redis_pool: crate::db::redis_pool::create_pool(&config.redis)?,
             elements: Arc::new(crate::domain::create_default_element_registry()?),
             components: Arc::new(crate::domain::create_default_component_registry()?),

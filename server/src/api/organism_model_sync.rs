@@ -206,7 +206,7 @@ pub(super) async fn sync(
     body: Bytes,
 ) -> Result<Json<Manifest>, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
-    let guard = state.organism_model_storage_lock.clone().lock_owned().await;
+    let guard = state.organism_model_storage_lock.clone().write_owned().await;
     let (root, _) = program_path(&state, &ids, session.user_id, "", true).await?;
     let write = method == axum::http::Method::PUT;
     let roots = if write {

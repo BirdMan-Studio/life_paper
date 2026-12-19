@@ -127,7 +127,7 @@ async fn create_model(
     Json(request): Json<CreateModelRequest>,
 ) -> Result<(StatusCode, Json<DataResponse<ModelResponse>>), ApiError> {
     let session = authenticate(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let name = request.name.trim();
     if name.is_empty() || name.chars().count() > 128 {
         return Err(ApiError::BadRequest(
@@ -320,7 +320,7 @@ async fn list_folder(
     Query(query): Query<EntryPathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (_, target) = program_path(&state, &ids, session.user_id, &query.path, true).await?;
     let mut reader = tokio::fs::read_dir(&target)
         .await
@@ -355,7 +355,7 @@ async fn create_folder(
     Json(request): Json<CreateFolderRequest>,
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (root, target) = program_path(&state, &ids, session.user_id, &request.path, false).await?;
     super::storage_quota::check_upload(&state, session.user_id, root, target.clone(), None).await?;
     tokio::fs::create_dir_all(target).await.map_err(fs_error)?;
@@ -370,7 +370,7 @@ async fn upload_file(
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (root, target) = program_path(&state, &ids, session.user_id, &query.path, false).await?;
     super::storage_quota::check_upload(
         &state,
@@ -394,7 +394,7 @@ async fn read_file(
     Query(query): Query<EntryPathQuery>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (_, target) = program_path(&state, &ids, session.user_id, &query.path, false).await?;
     let metadata = tokio::fs::metadata(&target)
         .await
@@ -416,7 +416,7 @@ async fn delete_entry(
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
     protect_instance_entry(&ids, &query.path)?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (_, target) = program_path(&state, &ids, session.user_id, &query.path, false).await?;
     let metadata = tokio::fs::metadata(&target)
         .await
@@ -437,7 +437,7 @@ async fn rename_entry(
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate_game(&state, &headers).await?;
     protect_instance_entry(&ids, &request.path)?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     let (_, source) = program_path(&state, &ids, session.user_id, &request.path, false).await?;
     let name = request.name.trim();
     if !is_safe_entry_name(name) {
@@ -469,7 +469,7 @@ async fn delete_model(
     Path(model_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let session = authenticate(&state, &headers).await?;
-    let _storage_guard = state.organism_model_storage_lock.lock().await;
+    let _storage_guard = state.organism_model_storage_lock.write().await;
     ensure_owned(&state, model_id, session.user_id).await?;
     let folder = state.organism_model_storage.join(model_id.to_string());
     let tombstone = state

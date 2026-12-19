@@ -1,3 +1,7 @@
+import base64
+import importlib.util
+import marshal
+import zlib
 import builtins
 import contextlib
 import importlib.abc
@@ -14,6 +18,7 @@ import time
 import traceback
 import types
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -26,6 +31,32 @@ def send(value):
     protocol_out.flush()
 
 
+@lru_cache(maxsize=16)
+def _template(source):
+    # Exact bytes, not a name or an instance ID. Never execute this template.
+    return compile(source, "<program>", "exec")
+
+
+def _bind_filename(code, filename):
+    # Nested functions and comprehensions have their own co_filename too.
+    constants = tuple(_bind_filename(c, filename) if isinstance(c, types.CodeType)
+                      else c for c in code.co_consts)
+    return code.replace(co_filename=filename, co_consts=constants)
+
+
+def _load_code(path):
+    source = path.read_bytes()
+    filename = str(path)
+    if len(source) > 65536:
+        return compile(source, filename, "exec")
+    try:
+        template = _template(source)
+    except SyntaxError as exc:
+        exc.filename = filename
+        raise
+    return _bind_filename(template, filename)
+
+
 class ProgramLoader(importlib.abc.Loader):
     def __init__(self, root, relative, cache):
         self.root, self.relative, self.cache = root, relative, cache
@@ -36,7 +67,7 @@ class ProgramLoader(importlib.abc.Loader):
     def exec_module(self, module):
         if self.relative not in self.cache:
             path = self.root / self.relative
-            self.cache[self.relative] = compile(path.read_bytes(), str(path), "exec")
+            self.cache[self.relative] = _load_code(path)
         exec(self.cache[self.relative], module.__dict__)
 
 
@@ -61,15 +92,57 @@ class ProgramFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+def _restore_me(me, layout):
+    # Unpack the indexed dynamic state into the existing SDK shape. The
+    # cached dictionaries are never used as mutable state or user modules.
+    composition = layout["composition"]
+    states = {}
+    components = {}
+    if len(me["component_states"]) != len(layout["parts"]):
+        raise RuntimeError("inconsistent AI layout")
+    for part, state in zip(layout["parts"], me["component_states"]):
+        key = part["id"]
+        state["properties"] = part["properties"]
+        state["container"]["non_gas_capacity_mg"] = part["non_gas_capacity_mg"]
+        state["container"]["gas_capacity_ul"] = part["gas_capacity_ul"]
+        states[key] = state
+        model = composition["components"][key]
+        components[key] = dict(state, id=key, component=model["component"],
+                               placement=model["placement"], api=part["api"])
+    me.update(composition=composition, component_states=states, components=components)
+
+
+def _install_compiled(artifact, cache):
+    # Only the server's private compile-only process supplies artifacts.
+    # Never unmarshal files from a player directory or data returned by an AI.
+    magic, _, encoded = artifact.partition(":")
+    if magic != importlib.util.MAGIC_NUMBER.hex():
+        return False
+    try:
+        modules = marshal.loads(zlib.decompress(base64.b64decode(encoded, validate=True)))
+    except (ValueError, EOFError, TypeError, zlib.error):
+        return False
+    cache.update(modules)
+    return True
+
+
 def invoke(payload, sdk_code, code_cache, cache_limit, workspace):
-    root = Path(payload["program"]).resolve()
+    # The server supplies an absolute, validated snapshot directory. Do not
+    # traverse all its ancestors via resolve() on every decision.
+    root = Path(payload["program"])
     key = (str(root), payload["version"])
     cache = code_cache.pop(key, {})
     cache_hit = "main.py" in cache
+    shared_hit = False
+    if not cache_hit and payload.get("artifact"):
+        shared_hit = _install_compiled(payload["artifact"], cache)
     code_cache[key] = cache
     while len(code_cache) > cache_limit:
         code_cache.popitem(last=False)
     context = payload["context"]
+    if "layout" in payload:
+        cache[None] = payload["layout"]
+    _restore_me(context["me"], cache[None])
     sdk = types.ModuleType("life_game")
     exec(sdk_code, sdk.__dict__)
     logs = io.StringIO()
@@ -108,6 +181,7 @@ def invoke(payload, sdk_code, code_cache, cache_limit, workspace):
     baseline_threads = set(threading.enumerate())
     scratch = tempfile.mkdtemp(prefix="call-", dir=workspace)
     result = {"type": "result", "ok": False, "memory": None, "logs": "", "error": None,
+              "layout_cache_hit": "layout" not in payload, "shared_code_hit": shared_hit,
               "code_cache_hit": cache_hit, "load_us": 0, "execution_us": 0, "reusable": True}
     game = sdk.Game(context, query, log)
     try:
@@ -160,7 +234,12 @@ def invoke(payload, sdk_code, code_cache, cache_limit, workspace):
         os.chdir(baseline_cwd)
         if set(threading.enumerate()) != baseline_threads:
             result["reusable"] = False
-        shutil.rmtree(scratch)
+        # Most calls create nothing. Keep a fresh directory per invocation
+        # but avoid recursive traversal on the empty-directory fast path.
+        try:
+            os.rmdir(scratch)
+        except OSError:
+            shutil.rmtree(scratch)
     return result
 
 
@@ -170,12 +249,16 @@ def run():
     code_cache = OrderedDict()
     send({"type": "ready", "pid": os.getpid()})
     for line in protocol_in:
-        payload = json.loads(line)
-        result = invoke(payload, sdk_code, code_cache, init["cache_entries"], init["workspace"])
-        result["call_id"] = payload["call_id"]
-        send(result)
-        if not result["reusable"]:
-            break
+        batch = json.loads(line)
+        for index, payload in enumerate(batch):
+            if index and protocol_in.readline() != "next\n":
+                return
+            result = invoke(payload, sdk_code, code_cache, init["cache_entries"], init["workspace"])
+            result["call_id"] = payload["call_id"]
+            send(result)
+            if not result["reusable"]:
+                return
+        del batch, payload, result, line
 
 
 run()

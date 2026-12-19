@@ -181,6 +181,13 @@ class Game(ReadOnly):
     def __init__(self, context, query, log):
         me = dict(context["me"])
         classes = {}
+        # Both public views expose the same immutable component state.
+        # Freeze its nested values once, not once per view.
+        if "component_states" in me:
+            states = {key: ReadOnly(state) for key, state in me["component_states"].items()}
+            me["component_states"] = states
+            for key, component in me["components"].items():
+                component.update(states[key])
         me["components"] = {key: make_component(value, query, classes) for key, value in me["components"].items()}
         super().__init__({
             "me": me,

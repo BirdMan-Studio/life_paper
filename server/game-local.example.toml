@@ -13,4 +13,8 @@ enabled = false
 python = "python"
 # Omit workers to use all logical CPUs available to the server.
 # workers = 4
+# Maximum independent programs per worker dispatch (1 disables batching).
+batch_size = 2
+# Compile a new snapshot once for all Python workers.
+shared_compile = true
 cache_entries = 10000

@@ -119,7 +119,7 @@ pub async fn run(central_only: bool) -> anyhow::Result<()> {
         organism_models: db::OrganismModelRepository::new(pg_pool),
         organism_model_storage: Arc::new(organism_model_storage),
         organism_instance_storage: Arc::new(organism_instance_storage),
-        organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+        organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         redis_pool,
         elements,
         components,
@@ -336,7 +336,7 @@ pub async fn run_game() -> anyhow::Result<()> {
         elements: Arc::new(domain::create_default_element_registry()?),
         components: Arc::new(domain::create_default_component_registry()?),
         organism_instance_storage: Arc::new(storage),
-        organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+        organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
     };
     let app = api::game_router(state.clone())
         .merge(crate::administration::game_routes(state.clone(), logs.clone()))

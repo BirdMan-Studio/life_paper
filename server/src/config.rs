@@ -30,6 +30,8 @@ pub struct AiConfig {
     pub timeout_ms: u64,
     pub max_queries: usize,
     pub workers: usize,
+    pub batch_size: usize,
+    pub shared_compile: bool,
     pub cache_entries: usize,
 }
 
@@ -41,6 +43,8 @@ impl Default for AiConfig {
             timeout_ms: 2000,
             max_queries: 256,
             workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            batch_size: 2,
+            shared_compile: true,
             cache_entries: 10_000,
         }
     }
@@ -83,6 +87,10 @@ timeout_ms = 2000
 max_queries = 256
 # Omit workers to use all logical CPUs available to the server.
 # workers = 4
+# Maximum independent programs per worker dispatch (1 disables batching).
+batch_size = 2
+# Compile a new snapshot once for all Python workers.
+shared_compile = true
 cache_entries = 10000
 
 # ===== PostgreSQL 配置 =====
@@ -205,6 +213,8 @@ mod tests {
         assert_eq!((explicit.workers, explicit.cache_entries), (32, 256));
         let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(template.ai.workers, config.workers);
+        assert_eq!(template.ai.batch_size, config.batch_size);
+        assert_eq!(toml::from_str::<AiConfig>("batch_size = 1").unwrap().batch_size, 1);
         assert_eq!(template.ai.cache_entries, config.cache_entries);
         let value: toml::Value = toml::from_str(DEFAULT_CONFIG).unwrap();
         let mut value = value;

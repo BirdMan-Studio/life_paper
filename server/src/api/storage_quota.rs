@@ -390,7 +390,7 @@ mod tests {
                 .unwrap(),
             ),
             organism_instance_storage: Arc::new(instances.clone()),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         };
         let app = crate::api::game_router(state);
         let request = |method: &str, path: String, body: &'static str| {

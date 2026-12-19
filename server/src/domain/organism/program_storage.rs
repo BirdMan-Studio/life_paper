@@ -9,6 +9,63 @@ const DEFAULT_CODE: &str = include_str!("../../../python/main.py");
 
 /// Content-based versions detect same-size edits and helper/resource changes too.
 pub fn fingerprint(root: &Path) -> io::Result<String> {
+    scan(root, None)
+}
+
+// Retain only a small program while hashing. Large resources still stream
+// through the bounded fingerprint buffer and use the normal copy path.
+#[derive(Default)]
+pub(crate) struct ProgramImage(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+pub(crate) fn read_image(root: &Path) -> io::Result<(String, Option<ProgramImage>)> {
+    let mut image = Some(ProgramImage::default());
+    let version = scan(root, Some(&mut image))?;
+    Ok((version, image))
+}
+
+impl ProgramImage {
+    // Use the bytes that were fingerprinted, never serialized code from disk.
+    pub(crate) fn python_sources(&self) -> Option<Vec<(String, String)>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut total = 0;
+        let mut sources = Vec::new();
+        for (path, data) in &self.0 {
+            let Some(data) = data else { continue };
+            if path.extension().is_none_or(|ext| ext != "py") {
+                continue;
+            }
+            total += data.len();
+            if total > 128 * 1024 || sources.len() == 32 {
+                return None;
+            }
+            sources.push((path.to_str()?.replace('\\', "/"), STANDARD.encode(data)));
+        }
+        Some(sources)
+    }
+
+    pub(crate) fn write(self, target: &Path) -> io::Result<()> {
+        fs::create_dir(target)?;
+        let result = (|| {
+            for (path, data) in self.0 {
+                let path = target.join(path);
+                match data {
+                    Some(bytes) => fs::write(path, bytes)?,
+                    None => fs::create_dir(path)?,
+                }
+            }
+            if !target.join(ENTRY_FILE).is_file() {
+                return Err(invalid("program missing main.py"));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(target);
+        }
+        result
+    }
+}
+
+fn scan(root: &Path, mut image: Option<&mut Option<ProgramImage>>) -> io::Result<String> {
     use io::Read;
     use sha2::{Digest, Sha256};
     checked_path(root, "", true)?;
@@ -32,10 +89,14 @@ pub fn fingerprint(root: &Path) -> io::Result<String> {
             hash.update(relative_text.as_bytes());
             if metadata.is_dir() {
                 hash.update(b"directory");
+                if let Some(Some(files)) = image.as_deref_mut() {
+                    files.0.push((relative.clone(), None));
+                }
                 pending.push(relative);
             } else if metadata.is_file() {
                 let mut file = fs::File::open(path)?;
                 let mut size = 0u64;
+                let mut data = Vec::new();
                 let mut buffer = [0u8; 8192];
                 hash.update(b"file");
                 hash.update(metadata.len().to_le_bytes());
@@ -49,7 +110,17 @@ pub fn fingerprint(root: &Path) -> io::Result<String> {
                     if total > MAX_ACCOUNT_STORAGE_BYTES {
                         return Err(invalid("program exceeds copy size limit"));
                     }
+                    if let Some(slot) = image.as_deref_mut() {
+                        if total > 1024 * 1024 {
+                            *slot = None;
+                        } else if slot.is_some() {
+                            data.extend_from_slice(&buffer[..read]);
+                        }
+                    }
                     hash.update(&buffer[..read]);
+                }
+                if let Some(Some(files)) = image.as_deref_mut() {
+                    files.0.push((relative, Some(data)));
                 }
                 if size != metadata.len() {
                     return Err(invalid("program changed while reading"));
@@ -168,6 +239,25 @@ pub fn clone_program(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captured_image_matches_fingerprint_and_preserves_nested_resources() {
+        let root = std::env::temp_dir().join(format!("image-test-{}", uuid::Uuid::new_v4()));
+        let model = root.join("model");
+        fs::create_dir_all(model.join("lib/empty")).unwrap();
+        fs::write(model.join(ENTRY_FILE), "import lib").unwrap();
+        fs::write(model.join("lib/data.bin"), [0, 255, 1]).unwrap();
+        let (version, image) = read_image(&model).unwrap();
+        assert_eq!(version, fingerprint(&model).unwrap());
+        fs::write(model.join("lib/data.bin"), [1, 255, 1]).unwrap();
+        let target = root.join("copy");
+        image.unwrap().write(&target).unwrap();
+        assert_eq!(fingerprint(&target).unwrap(), version);
+        assert!(target.join("lib/empty").is_dir());
+        fs::File::create(model.join("big")).unwrap().set_len(1024 * 1024).unwrap();
+        assert!(read_image(&model).unwrap().1.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn clones_entire_program_without_sharing_files() {
         let root = std::env::temp_dir().join(format!("program-test-{}", uuid::Uuid::new_v4()));

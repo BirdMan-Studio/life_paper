@@ -324,7 +324,7 @@ async fn create_organism(
     if world.owner_user_id != session.user_id {
         return Err(ApiError::Forbidden);
     }
-    let storage_guard = state.organism_model_storage_lock.clone().lock_owned().await;
+    let storage_guard = state.organism_model_storage_lock.clone().write_owned().await;
     let record = state
         .model(
             request.model_id,
@@ -502,7 +502,7 @@ async fn delete_local_world(
     if !matches!(&state.identity, crate::game_state::GameIdentity::Local { .. }) {
         return Err(ApiError::Forbidden);
     }
-    let guard = state.organism_model_storage_lock.clone().lock_owned().await;
+    let guard = state.organism_model_storage_lock.clone().write_owned().await;
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let world = state.worlds.get(id).ok_or(ApiError::NotFound)?;

@@ -1,3 +1,6 @@
+pub(super) mod compiler;
+pub(super) mod layout;
+mod watch;
 use crate::{
     config::AiConfig,
     domain::{
@@ -10,15 +13,56 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Instant,
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
+
+type Assignment = (super::ai_worker::Worker, OwnedSemaphorePermit);
+
+#[derive(Default)]
+struct Affinity {
+    waiting: std::collections::VecDeque<(u32, oneshot::Sender<Assignment>)>,
+    consecutive: usize,
+}
+
+impl Affinity {
+    // Hand a warm worker directly to a matching ready job. Reserve at least
+    // one in four completions for the FIFO, including new and edited programs.
+    fn handoff(&mut self, assignment: Assignment) -> Option<Assignment> {
+        self.waiting.retain(|(_, tx)| !tx.is_closed());
+        if self.consecutive < 3 {
+            let pid = assignment.0.pid();
+            if let Some(index) = self.waiting.iter().position(|(id, _)| *id == pid) {
+                let (_, tx) = self.waiting.remove(index).unwrap();
+                match tx.send(assignment) {
+                    Ok(()) => {
+                        self.consecutive += 1;
+                        return None;
+                    }
+                    Err(returned) => {
+                        self.consecutive = 0;
+                        return Some(returned);
+                    }
+                }
+            }
+        }
+        self.consecutive = 0;
+        Some(assignment)
+    }
+}
 
 pub struct AiRuntime {
     pub config: AiConfig,
-    gate: Semaphore,
+    prepare: Semaphore,
+    gate: Arc<Semaphore>,
+    affinity: StdMutex<Affinity>,
     idle: StdMutex<Vec<super::ai_worker::Worker>>,
+    compilers: compiler::Pool,
+    watches: Arc<watch::Watches>,
     snapshots: Arc<StdMutex<LinkedHashMap<PathBuf, CachedSnapshot>>>,
     running: Arc<StdMutex<HashSet<PathBuf>>>,
 }
@@ -27,7 +71,7 @@ pub struct AiContext {
     spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     pub payload: Value,
     world: Arc<World>,
-    organism: OrganismInstance,
+    organism_id: uuid::Uuid,
     full_visibility: bool,
     elements: Arc<crate::domain::ElementRegistry>,
     terrains: Arc<crate::domain::TerrainRegistry>,
@@ -43,34 +87,7 @@ impl AiContext {
         spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     ) -> Self {
         let full_visibility = metadata.is_tutorial() || world.ai_full_visibility;
-        let mut me = serde_json::to_value(organism).expect("serializable organism");
-        me.as_object_mut().unwrap().remove("ai");
-        me["rotation"] = json!(f64::from(organism.rotation_mdeg) / 1000.0);
-        let components: Map<String, Value> = organism
-            .composition
-            .components
-            .iter()
-            .map(|(id, part)| {
-                let mut value = serde_json::to_value(&organism.component_states[id])
-                    .expect("serializable component state");
-                value["id"] = json!(id);
-                value["component"] = json!(part.component);
-                value["placement"] = json!(part.placement);
-                value["api"] = json!(
-                    organism.component_states[id]
-                        .properties
-                        .api
-                        .clone()
-                        .unwrap_or_else(|| {
-                            crate::domain::organism_component::builtin_component_api(
-                                part.component.as_str(),
-                            )
-                        })
-                );
-                (id.to_string(), value)
-            })
-            .collect();
-        me["components"] = json!(components);
+        let me = layout::dynamic_me(organism);
         let payload = json!({
             "me": me,
             "world": {
@@ -85,7 +102,7 @@ impl AiContext {
         let mut context = Self {
             payload,
             world,
-            organism: organism.clone(),
+            organism_id: organism.id,
             full_visibility,
             elements,
             terrains,
@@ -96,6 +113,10 @@ impl AiContext {
             context.payload["world"]["_tiles"] = json!([tile["data"]]);
         }
         context
+    }
+
+    fn organism(&self) -> &OrganismInstance {
+        &self.world.organisms[&self.organism_id]
     }
 
     pub fn component_command(
@@ -123,7 +144,7 @@ impl AiContext {
             let id = action.as_object_mut().and_then(|m| m.remove("component_id"))
                 .and_then(|v| serde_json::from_value::<uuid::Uuid>(v).ok())
                 .ok_or_else(|| error("BAD_REQUEST", "invalid component"))?;
-            let state = self.organism.component_states.get(&id)
+            let state = self.organism().component_states.get(&id)
                 .ok_or_else(|| error("FORBIDDEN", "unknown component"))?;
             let action = serde_json::from_value(action)
                 .map_err(|_| error("BAD_REQUEST", "invalid reaction arguments"))?;
@@ -134,12 +155,12 @@ impl AiContext {
         let request: Request = serde_json::from_value(params.clone())
             .map_err(|_| error("BAD_REQUEST", "invalid component command parameters"))?;
         let part = self
-            .organism
+            .organism()
             .composition
             .components
             .get(&request.component_id)
             .ok_or_else(|| error("FORBIDDEN", "component does not belong to this organism"))?;
-        let state = &self.organism.component_states[&request.component_id];
+        let state = &self.organism().component_states[&request.component_id];
         let api = state
             .properties
             .api
@@ -250,7 +271,7 @@ impl AiContext {
         let Ok(fields) = serde_json::from_value(params.clone()) else {
             return json!({"error":{"code":"BAD_REQUEST","message":"invalid antenna fields"}});
         };
-        super::dynamics::sense(index, &self.organism, &self.world, &self.terrains, id, pending, fields)
+        super::dynamics::sense(index, self.organism(), &self.world, &self.terrains, id, pending, fields)
             .unwrap_or_else(|| json!({"error":{"code":"FORBIDDEN","message":"requires a working antenna"}}))
     }
 
@@ -303,7 +324,7 @@ impl AiContext {
                     return bad("limit must be between 1 and 100");
                 };
                 let organisms: Vec<_> = self.world.organisms.values()
-                    .filter(|other| self.full_visibility || other.id == self.organism.id)
+                    .filter(|other| self.full_visibility || other.id == self.organism().id)
                     .skip(offset).take(limit as usize)
                     .map(|other| json!({"id": other.id, "name": other.name, "position": other.position, "rotation": f64::from(other.rotation_mdeg) / 1000.0}))
                     .collect();
@@ -314,16 +335,24 @@ impl AiContext {
     }
 }
 
-struct ProgramSnapshot(PathBuf);
+struct ProgramSnapshot {
+    artifact: std::sync::OnceLock<Arc<compiler::Artifact>>,
+    layout: StdMutex<Option<Arc<layout::Layout>>>,
+    path: PathBuf,
+    // Only a hint: never wait for a busy worker or use this as a cache key.
+    preferred_pid: AtomicU32,
+}
+
 impl Drop for ProgramSnapshot {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
             tracing::warn!(%error, "failed to remove AI program snapshot");
         }
     }
 }
 
 struct CachedSnapshot {
+    stamp: watch::Stamp,
     version: String,
     snapshot: Arc<ProgramSnapshot>,
 }
@@ -352,6 +381,28 @@ pub struct AiOutput {
     pub memory: Option<Map<String, Value>>,
 }
 
+impl AiOutput {
+    pub(super) fn failed(error: String) -> Self {
+        Self {
+            report: AiRunReport {
+                ok: false,
+                error: Some(error),
+                logs: String::new(),
+                duration_ms: 0,
+                metrics: Default::default(),
+                commands: Vec::new(),
+            },
+            memory: None,
+        }
+    }
+}
+
+struct Prepared {
+    _running: RunningProgram,
+    snapshot: Arc<ProgramSnapshot>,
+    call: super::ai_worker::Call,
+}
+
 impl AiRuntime {
     pub fn new(config: AiConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -374,10 +425,15 @@ impl AiRuntime {
             (1..=10_000).contains(&config.cache_entries),
             "ai.cache_entries must be 1..10000"
         );
+        anyhow::ensure!((1..=8).contains(&config.batch_size), "ai.batch_size must be 1..8");
         Ok(Self {
-            gate: Semaphore::new(config.workers),
+            compilers: compiler::Pool::new(config.workers),
+            prepare: Semaphore::new(config.workers.min(6)),
+            gate: Arc::new(Semaphore::new(config.workers)),
+            affinity: StdMutex::default(),
             config,
             idle: StdMutex::new(Vec::new()),
+            watches: Arc::default(),
             snapshots: Arc::new(StdMutex::new(LinkedHashMap::new())),
             running: Arc::new(StdMutex::new(HashSet::new())),
         })
@@ -395,6 +451,7 @@ impl AiRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.compilers.shutdown().await;
         let workers = std::mem::take(&mut *self.idle.lock().unwrap());
         for mut worker in workers {
             worker.stop().await;
@@ -404,45 +461,100 @@ impl AiRuntime {
     async fn snapshot(
         &self,
         source: &Path,
-        storage_lock: Arc<Mutex<()>>,
+        storage_lock: Arc<RwLock<()>>,
     ) -> anyhow::Result<(Arc<ProgramSnapshot>, String, bool)> {
-        let guard = storage_lock.lock_owned().await;
+        let guard = storage_lock.clone().read_owned().await;
+        // Check the shared directory generation before any file operation.
+        if let Some(entry) = self.snapshots.lock().unwrap().to_back(source)
+            && entry.stamp.clean()
+        {
+            return Ok((entry.snapshot.clone(), entry.version.clone(), true));
+        }
+        // Concurrent snapshots are read-only. Creating a missing default program
+        // requires exclusive access, with no read-to-write lock upgrade.
+        let guard = if tokio::fs::try_exists(source.join(program_storage::ENTRY_FILE)).await? {
+            guard
+        } else {
+            drop(guard);
+            let writer = storage_lock.write_owned().await;
+            let root = source.to_owned();
+            tokio::task::spawn_blocking(move || {
+                program_storage::ensure_entry(&root)?;
+                Ok::<_, std::io::Error>(writer.downgrade())
+            })
+            .await??
+        };
         let source = source.to_path_buf();
+        let watches = self.watches.clone();
         let cache = self.snapshots.clone();
         let limit = self.config.cache_entries;
-        Ok(tokio::task::spawn_blocking(move || {
+        let shared = self.config.shared_compile;
+        let (snapshot, version, hit, sources) = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            program_storage::ensure_entry(&source)?;
-            let version = program_storage::fingerprint(&source)?;
-            // Keep per-instance isolation and check edits even on warm hits.
+            // Arm before scanning: a concurrent external edit also invalidates
+            // the new stamp, rather than being lost between scan and publication.
+            let stamp = watches.arm(&source);
+            let (version, image) = program_storage::read_image(&source)?;
             if let Some(entry) = cache.lock().unwrap().to_back(&source)
                 && entry.version == version
             {
-                return Ok::<_, std::io::Error>((entry.snapshot.clone(), version, true));
+                entry.stamp = stamp;
+                return Ok::<_, std::io::Error>((entry.snapshot.clone(), version, true, None));
             }
             let path = std::env::temp_dir().join(format!("life-paper-ai-{}", uuid::Uuid::new_v4()));
-            program_storage::clone_program(&source, &path)?;
-            let snapshot = Arc::new(ProgramSnapshot(path));
-            let mut entries = cache.lock().unwrap();
-            let replaced = entries.insert(source, CachedSnapshot {
-                version: version.clone(),
-                snapshot: snapshot.clone(),
+            let path = std::path::absolute(path)?;
+            let sources = if shared {
+                image
+                    .as_ref()
+                    .and_then(program_storage::ProgramImage::python_sources)
+            } else {
+                None
+            };
+            match image {
+                Some(files) => files.write(&path)?,
+                None => program_storage::clone_program(&source, &path)?,
+            }
+            let snapshot = Arc::new(ProgramSnapshot {
+                artifact: Default::default(),
+                layout: StdMutex::default(),
+                path,
+                preferred_pid: AtomicU32::new(0),
             });
+            let mut entries = cache.lock().unwrap();
+            let replaced = entries.insert(
+                source,
+                CachedSnapshot {
+                    stamp,
+                    version: version.clone(),
+                    snapshot: snapshot.clone(),
+                },
+            );
             let evicted = (entries.len() > limit).then(|| entries.pop_front());
             // Snapshot destruction removes a directory. Keep it outside both locks.
             drop(entries);
             drop(_guard);
             drop((replaced, evicted));
-            Ok((snapshot, version, false))
+            Ok((snapshot, version, false, sources))
         })
-        .await??)
+        .await??;
+        // No storage locks or execution permits are held while compiling.
+        // RunningProgram serializes preparations for this instance.
+        if let Some(files) = sources
+            && let Some(code) = self
+                .compilers
+                .compile(&self.config, &snapshot.path, files)
+                .await
+        {
+            let _ = snapshot.artifact.set(code);
+        }
+        Ok((snapshot, version, hit))
     }
 
     #[cfg(test)]
     async fn run(
         &self,
         source: &Path,
-        storage_lock: Arc<Mutex<()>>,
+        storage_lock: Arc<RwLock<()>>,
         context: AiContext,
     ) -> anyhow::Result<AiOutput> {
         self.run_with_capacity(source, storage_lock, context, false)
@@ -452,108 +564,218 @@ impl AiRuntime {
     pub async fn run_scheduled(
         &self,
         source: &Path,
-        storage_lock: Arc<Mutex<()>>,
+        storage_lock: Arc<RwLock<()>>,
         context: AiContext,
     ) -> anyhow::Result<AiOutput> {
         self.run_with_capacity(source, storage_lock, context, true)
             .await
     }
 
+    async fn acquire_worker(
+        &self,
+        preferred: u32,
+        immediate: Option<OwnedSemaphorePermit>,
+    ) -> anyhow::Result<(Option<super::ai_worker::Worker>, OwnedSemaphorePermit)> {
+        let permit = if let Some(permit) = immediate {
+            permit
+        } else if preferred == 0 || self.gate.available_permits() != 0 {
+            self.gate.clone().acquire_owned().await?
+        } else {
+            let (tx, mut rx) = oneshot::channel();
+            {
+                let mut affinity = self.affinity.lock().unwrap();
+                affinity.waiting.retain(|(_, tx)| !tx.is_closed());
+                affinity.waiting.push_back((preferred, tx));
+            }
+            tokio::select! {
+                biased;
+                assignment = &mut rx => {
+                    let (worker, permit) = assignment?;
+                    return Ok((Some(worker), permit));
+                }
+                permit = self.gate.clone().acquire_owned() => {
+                    // A concurrent release can race the FIFO wake. Keep the
+                    // warm assignment and return the spare permit in that case.
+                    rx.close();
+                    if let Ok((worker, reserved)) = rx.try_recv() {
+                        return Ok((Some(worker), reserved));
+                    }
+                    permit?
+                }
+            }
+        };
+        let mut pool = self.idle.lock().unwrap();
+        let worker = match pool.iter().position(|w| w.pid() == preferred) {
+            Some(index) => Some(pool.swap_remove(index)),
+            None => pool.pop(),
+        };
+        Ok((worker, permit))
+    }
+
     async fn run_with_capacity(
         &self,
         source: &Path,
-        storage_lock: Arc<Mutex<()>>,
+        storage_lock: Arc<RwLock<()>>,
         context: AiContext,
         wait: bool,
     ) -> anyhow::Result<AiOutput> {
-        anyhow::ensure!(self.config.enabled, "AI execution is disabled");
-        let total = Instant::now();
-        let _permit = if wait {
-            self.gate.acquire().await.map_err(|_| AiBusy)?
+        let immediate = if wait {
+            None
         } else {
-            self.gate.try_acquire().map_err(|_| AiBusy)?
+            Some(self.gate.clone().try_acquire_owned().map_err(|_| AiBusy)?)
         };
-        let source = source.to_path_buf();
+        let job = self
+            .prepare_call(source.to_owned(), storage_lock, context)
+            .await?;
+        let mut outputs = self.dispatch(std::slice::from_ref(&job), immediate).await?;
+        Ok(outputs.pop().expect("one result per call"))
+    }
+
+    async fn prepare_call(
+        &self,
+        source: PathBuf,
+        storage_lock: Arc<RwLock<()>>,
+        context: AiContext,
+    ) -> anyhow::Result<Prepared> {
+        anyhow::ensure!(self.config.enabled, "AI execution is disabled");
+        let started = Instant::now();
         if !self.running.lock().unwrap().insert(source.clone()) {
             return Err(AiBusy.into());
         }
-        let _running = RunningProgram {
+        let running = RunningProgram {
             source: source.clone(),
             running: self.running.clone(),
         };
+        let _preparation = self.prepare.acquire().await?;
         let snapshot_started = Instant::now();
         let (snapshot, version, hit) = self.snapshot(&source, storage_lock).await?;
-        let mut metrics = AiRunMetrics {
-            code_version: version.clone(),
+        let metrics = AiRunMetrics {
+            code_version: version,
             snapshot_cache_hit: hit,
             snapshot_us: snapshot_started.elapsed().as_micros() as u64,
             ..Default::default()
         };
-        let mut idle = self.idle.lock().unwrap().pop();
+        Ok(Prepared {
+            _running: running,
+            call: super::ai_worker::Call {
+                artifact: snapshot.artifact.get().cloned(),
+                layout: layout::Layout::current(&snapshot.layout, context.organism()),
+                context: Arc::new(context),
+                program: snapshot.path.clone(),
+                metrics,
+                started,
+            },
+            snapshot,
+        })
+    }
+
+    // Jobs are already grouped by world, tick and owner. A missing program
+    // fails only its own slot; later outputs retain their original positions.
+    pub(super) async fn run_batch(
+        &self,
+        requests: Vec<(PathBuf, AiContext)>,
+        storage_lock: Arc<RwLock<()>>,
+    ) -> Vec<AiOutput> {
+        let mut results: Vec<Option<AiOutput>> = (0..requests.len()).map(|_| None).collect();
+        let mut positions = Vec::new();
+        let mut ready = Vec::new();
+        let tasks = requests
+            .into_iter()
+            .map(|(source, context)| self.prepare_call(source, storage_lock.clone(), context));
+        for (index, job) in futures_util::future::join_all(tasks)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            match job {
+                Ok(job) => {
+                    positions.push(index);
+                    ready.push(job);
+                }
+                Err(error) => results[index] = Some(AiOutput::failed(error.to_string())),
+            }
+        }
+        let mut offset = 0;
+        while offset < ready.len() {
+            // A dead worker only consumes the failing item. Its unstarted
+            // suffix obtains a fresh permit and can run on a different worker.
+            let outputs = self
+                .dispatch(&ready[offset..], None)
+                .await
+                .unwrap_or_else(|error| vec![AiOutput::failed(error.to_string())]);
+            for output in outputs {
+                results[positions[offset]] = Some(output);
+                offset += 1;
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("missing AI batch slot"))
+            .collect()
+    }
+
+    async fn dispatch(
+        &self,
+        jobs: &[Prepared],
+        immediate: Option<OwnedSemaphorePermit>,
+    ) -> anyhow::Result<Vec<AiOutput>> {
+        let owner = jobs[0].call.context.organism().owner_user_id;
+        anyhow::ensure!(
+            jobs.iter()
+                .all(|job| job.call.context.organism().owner_user_id == owner),
+            "AI batch must not mix owners"
+        );
+        let preferred = jobs[0].snapshot.preferred_pid.load(Ordering::Relaxed);
+        let (mut idle, permit) = self.acquire_worker(preferred, immediate).await?;
         if idle.as_mut().is_some_and(|worker| !worker.is_alive()) {
             idle = None;
         }
-        metrics.worker_reused = idle.is_some();
+        let reused = idle.is_some();
         let startup = Instant::now();
         let mut worker = match idle {
             Some(worker) => worker,
             None => super::ai_worker::Worker::start(&self.config).await?,
         };
-        if !metrics.worker_reused {
-            metrics.startup_us = startup.elapsed().as_micros() as u64;
+        let pid = worker.pid();
+        let mut calls = Vec::with_capacity(jobs.len());
+        for (index, job) in jobs.iter().enumerate() {
+            let mut call = job.call.clone();
+            call.metrics.worker_pid = pid;
+            call.metrics.worker_reused = reused || index > 0;
+            if !call.metrics.worker_reused {
+                call.metrics.startup_us = startup.elapsed().as_micros() as u64;
+            }
+            calls.push(call);
         }
-        metrics.worker_pid = worker.pid();
-        let exchange = Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_millis(self.config.timeout_ms),
-            worker.execute(
-                &context,
-                &snapshot.0,
-                &version,
-                self.config.max_queries,
-                &mut metrics,
-            ),
-        )
-        .await;
-        metrics.roundtrip_us = exchange.elapsed().as_micros() as u64;
-        let mut output = match result {
-            Ok(Ok((output, reusable))) => {
-                if reusable {
-                    self.idle.lock().unwrap().push(worker);
-                } else {
-                    worker.stop().await;
-                }
-                output
+        let (mut outputs, reusable) = worker.execute(calls, &self.config).await;
+        if reusable {
+            for job in jobs {
+                job.snapshot.preferred_pid.store(pid, Ordering::Relaxed);
             }
-            failure => {
-                worker.stop().await;
-                let error = match failure {
-                    Ok(Err(error)) => error.to_string(),
-                    _ => "AI execution timed out".into(),
-                };
-                AiOutput {
-                    report: AiRunReport {
-                        ok: false,
-                        logs: String::new(),
-                        error: Some(error),
-                        duration_ms: 0,
-                        metrics: Default::default(),
-                        commands: Vec::new(),
-                    },
-                    memory: None,
-                }
+            let unused = self.affinity.lock().unwrap().handoff((worker, permit));
+            if let Some((worker, _permit)) = unused {
+                self.idle.lock().unwrap().push(worker);
             }
-        };
-        metrics.total_us = total.elapsed().as_micros() as u64;
-        output.report.duration_ms = metrics.total_us / 1000;
-        output.report.metrics = metrics;
-        Ok(output)
+        } else {
+            worker.stop().await;
+            let index = outputs.len() - 1;
+            let report = &mut outputs[index].report;
+            if report.metrics.worker_pid == 0 {
+                report.metrics = jobs[index].call.metrics.clone();
+                report.metrics.worker_pid = pid;
+                report.metrics.worker_reused = reused || index > 0;
+                report.metrics.total_us = jobs[index].call.started.elapsed().as_micros() as u64;
+                report.duration_ms = report.metrics.total_us / 1000;
+            }
+        }
+        Ok(outputs)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use crate::domain::{
         BiologicalOrganism, OrganismProgramId, WorldDirectory, create_default_component_registry,
         create_default_terrain_registry,
@@ -635,7 +857,7 @@ mod tests {
             let output = runtime
                 .run(
                     &self.root.join("program"),
-                    Arc::new(Mutex::new(())),
+                    Arc::new(RwLock::new(())),
                     self.context(),
                 )
                 .await
@@ -887,6 +1109,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_sources_keep_instance_paths_resources_and_scratch_separate() {
+        let first = Fixture::new(true, false);
+        let second = Fixture::new(true, false);
+        let runtime = test_runtime(5000, 256, 8);
+        for (fixture, value) in [(&first, "one"), (&second, "two"), (&first, "one")] {
+            let root = fixture.root.join("program");
+            std::fs::write(root.join("data.txt"), value).unwrap();
+            std::fs::write(root.join("main.py"), r#"
+from pathlib import Path
+count = 0
+def main(game):
+    global count
+    count += 1
+    def nested():
+        return nested.__code__.co_filename
+    assert count == 1 and nested() == __file__ == main.__code__.co_filename
+    assert not Path('previous').exists()
+    Path('previous').write_text('private')
+    game.memory['value'] = Path(__file__).with_name('data.txt').read_text()
+"#).unwrap();
+            let result = run_fixture(&runtime, fixture).await;
+            assert!(result.report.ok, "{:?}", result.report);
+            assert_eq!(result.memory.unwrap()["value"], value);
+        }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_generation_rechecks_siblings_after_edits_and_replacements() {
+        let f = Fixture::new(true, false);
+        let a = f.root.join("program");
+        let b = f.root.join("second");
+        std::fs::create_dir(&b).unwrap();
+        for root in [&a, &b] {
+            std::fs::write(root.join("main.py"), "def main(game): pass").unwrap();
+            std::fs::create_dir(root.join("lib")).unwrap();
+            std::fs::write(root.join("lib/data"), "abc").unwrap();
+        }
+        let runtime = test_runtime(5000, 256, 8);
+        let lock = Arc::new(RwLock::new(()));
+        let (_, first, _) = runtime.snapshot(&a, lock.clone()).await.unwrap();
+        runtime.snapshot(&b, lock.clone()).await.unwrap();
+        #[cfg(windows)]
+        {
+            // NTFS may publish the directory's initial last-write timestamp
+            // during the first metadata scan. Revalidate such a generation.
+            let clean = || runtime.snapshots.lock().unwrap().get(&a).unwrap().stamp.clean();
+            for _ in 0..4 {
+                if clean() { break; }
+                runtime.snapshot(&a, lock.clone()).await.unwrap();
+            }
+            assert!(clean());
+        }
+        assert!(runtime.snapshot(&a, lock.clone()).await.unwrap().2);
+        std::fs::write(a.join("lib/data"), "def").unwrap();
+        std::fs::write(b.join("lib/data"), "ghi").unwrap();
+        let (next, version, hit) = runtime.snapshot(&a, lock.clone()).await.unwrap();
+        assert!(!hit);
+        assert_ne!(first, version);
+        assert_eq!(std::fs::read(next.path.join("lib/data")).unwrap(), b"def");
+        assert!(!runtime.snapshot(&b, lock.clone()).await.unwrap().2);
+        std::fs::rename(&a, f.root.join("old")).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        let (next, _, hit) = runtime.snapshot(&a, lock).await.unwrap();
+        assert!(!hit);
+        assert_eq!(std::fs::read(next.path.join("lib/data")).unwrap(), b"ghi");
+    }
+
+    #[tokio::test]
+    async fn layout_hits_keep_live_state_and_invalidate_structure() {
+        let f = Fixture::new(true, false);
+        let mut runtime = test_runtime(5000, 256, 4);
+        runtime.config.shared_compile = false;
+        let path = f.root.join("program");
+        std::fs::write(
+            path.join("main.py"),
+            r#"
+def main(game):
+    key = game.me.composition.root_body
+    part = game.me.components[key]
+    state = game.me.component_states[key]
+    assert part.properties.max_durability == state.properties.max_durability
+    assert part.energy_mj == state.energy_mj and not hasattr(game.me, 'ai')
+    game.memory['energy'] = part.energy_mj
+    game.memory['capacity'] = part.container.gas_capacity_ul
+    game.memory['angle'] = part.placement.rotation_mdeg
+    game.memory['maximum'] = state.properties.max_durability
+"#,
+        )
+        .unwrap();
+        let cold = run_fixture(&runtime, &f).await;
+        assert!(cold.report.ok, "{:?}", cold.report.error);
+        assert!(!cold.report.metrics.layout_cache_hit);
+        assert!(!cold.report.metrics.shared_code_hit);
+        let mut world = (*f.worlds.read_world(f.metadata.id, 7).unwrap()).clone();
+        let lock = Arc::new(RwLock::new(()));
+        for (i, hit) in [true, false, false, false, true].into_iter().enumerate() {
+            let o = world.organisms.get_mut(&f.id).unwrap();
+            let key = o.composition.root_body.unwrap();
+            let state = o.component_states.get_mut(&key).unwrap();
+            state.energy_mj = i as u64;
+            if i == 1 {
+                state.container.gas_capacity_ul += 5;
+            }
+            if i == 2 {
+                state.properties.max_durability += 3;
+            }
+            let part = o.composition.components.get_mut(&key).unwrap();
+            if i == 3 {
+                part.placement.rotation_mdeg += 30;
+            }
+            let expected = (
+                state.container.gas_capacity_ul,
+                state.properties.max_durability,
+                part.placement.rotation_mdeg,
+            );
+            let mut context = f.context();
+            context.world = Arc::new(world.clone());
+            context.payload["me"] = layout::dynamic_me(context.organism());
+            let output = runtime.run(&path, lock.clone(), context).await.unwrap();
+            assert!(output.report.ok, "{:?}", output.report.error);
+            assert_eq!(output.report.metrics.layout_cache_hit, hit);
+            let memory = output.memory.unwrap();
+            assert_eq!(memory["energy"], i);
+            assert_eq!(memory["capacity"], expected.0);
+            assert_eq!(memory["maximum"], expected.1);
+            assert_eq!(memory["angle"], expected.2);
+        }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn new_worker_reuses_compiled_entry_and_helper_with_fresh_globals() {
+        let f = Fixture::new(true, false);
+        let runtime = test_runtime(5000, 256, 8);
+        let path = f.root.join("program");
+        std::fs::write(path.join("brain.py"), "value = 9").unwrap();
+        std::fs::write(
+            path.join("main.py"),
+            r#"
+import brain
+def main(game):
+    assert main.__code__.co_filename == __file__
+    assert brain.value == 9
+    brain.value += 1
+    game.memory['value'] = brain.value
+"#,
+        )
+        .unwrap();
+        let first = run_fixture(&runtime, &f).await;
+        assert!(first.report.ok, "{:?}", first.report.error);
+        assert!(first.report.metrics.shared_code_hit);
+        let mut old = runtime.idle.lock().unwrap().pop().unwrap();
+        let next = run_fixture(&runtime, &f).await;
+        assert!(next.report.ok, "{:?}", next.report.error);
+        assert_ne!(old.pid(), next.report.metrics.worker_pid);
+        assert!(!next.report.metrics.code_cache_hit);
+        assert!(next.report.metrics.shared_code_hit);
+        assert!(!next.report.metrics.layout_cache_hit);
+        let warm = run_fixture(&runtime, &f).await;
+        assert!(warm.report.ok);
+        assert!(warm.report.metrics.code_cache_hit);
+        assert!(!warm.report.metrics.shared_code_hit);
+        assert!(warm.report.metrics.layout_cache_hit);
+        old.stop().await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn pooled_calls_cache_code_but_reset_modules_and_invalidate_same_size_edits() {
         let f = Fixture::new(true, false);
         let other = Fixture::new(true, false);
@@ -971,7 +1362,7 @@ mod tests {
         runtime
             .run(
                 &f.root.join("program"),
-                Arc::new(Mutex::new(())),
+                Arc::new(RwLock::new(())),
                 f.context(),
             )
             .await
@@ -1045,6 +1436,164 @@ mod tests {
         runtime.shutdown().await;
     }
 
+    fn batch_requests(f: &Fixture, programs: &[&str]) -> Vec<(PathBuf, AiContext)> {
+        programs
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let path = f.root.join(format!("instance-{index}"));
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("main.py"), source).unwrap();
+                (path, f.context())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batch_keeps_memory_errors_and_query_budgets_per_program() {
+        let f = Fixture::new(true, true);
+        let runtime = test_runtime(5000, 1, 8);
+        let jobs = batch_requests(
+            &f,
+            &[
+                "def main(game):\n    game.world.get_tile(9, 9)\n    game.memory['a'] = 1",
+                "def main(game):\n    game.memory['leak'] = True\n    raise ValueError('only me')",
+                "def main(game):\n    assert not game.memory\n    game.world.get_tile(2, 3)\n    game.memory['b'] = 2",
+            ],
+        );
+        let results = runtime.run_batch(jobs, Arc::new(RwLock::new(()))).await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].memory.as_ref().unwrap()["a"], 1);
+        assert!(
+            results[1]
+                .report
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("only me")
+        );
+        assert!(results[1].memory.is_none());
+        assert_eq!(results[2].memory.as_ref().unwrap()["b"], 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| r.report.metrics.worker_pid == results[0].report.metrics.worker_pid)
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_timeout_restarts_only_the_unstarted_suffix() {
+        let f = Fixture::new(true, false);
+        let mut runtime = test_runtime(5000, 2, 8);
+        runtime.warm_up().await.unwrap();
+        runtime.config.timeout_ms = 400;
+        let jobs = batch_requests(
+            &f,
+            &[
+                "import time\ndef main(game):\n    time.sleep(.23)\n    game.memory['value'] = 1",
+                "import time\ndef main(game):\n    time.sleep(.23)\n    game.memory['value'] = 2",
+                "def main(game):\n    while True: pass",
+                "def main(game):\n    game.memory['value'] = 4",
+            ],
+        );
+        let results = runtime.run_batch(jobs, Arc::new(RwLock::new(()))).await;
+        assert_eq!(results.len(), 4);
+        for i in [0, 1, 3] {
+            assert_eq!(results[i].memory.as_ref().unwrap()["value"], i + 1);
+        }
+        assert_eq!(
+            results[2].report.error.as_deref(),
+            Some("AI execution timed out")
+        );
+        assert_eq!(
+            results[1].report.metrics.worker_pid,
+            results[2].report.metrics.worker_pid
+        );
+        assert_ne!(
+            results[2].report.metrics.worker_pid,
+            results[3].report.metrics.worker_pid
+        );
+        assert!(runtime.running.lock().unwrap().is_empty());
+        assert_eq!(runtime.gate.available_permits(), 2);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn affinity_handoffs_preserve_capacity_and_yield_to_fifo() {
+        let runtime = Arc::new(test_runtime(5000, 256, 8));
+        runtime.warm_up().await.unwrap();
+        let mut worker = runtime.idle.lock().unwrap().pop().unwrap();
+        let pid = worker.pid();
+        let other = runtime.gate.clone().acquire_owned().await.unwrap();
+        let mut permit = runtime.gate.clone().acquire_owned().await.unwrap();
+        for turn in 0..4 {
+            let pool = runtime.clone();
+            let task = tokio::spawn(async move { pool.acquire_worker(pid, None).await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while runtime.affinity.lock().unwrap().waiting.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let unused = runtime.affinity.lock().unwrap().handoff((worker, permit));
+            assert_eq!(unused.is_some(), turn == 3);
+            if let Some((returned, slot)) = unused {
+                runtime.idle.lock().unwrap().push(returned);
+                drop(slot);
+            }
+            let (assigned, slot) = tokio::time::timeout(Duration::from_secs(2), task)
+                .await.unwrap().unwrap();
+            worker = assigned.unwrap();
+            permit = slot;
+            assert_eq!(worker.pid(), pid);
+            assert_eq!(runtime.gate.available_permits(), 0);
+        }
+        drop((other, permit));
+        assert_eq!(runtime.gate.available_permits(), 2);
+        worker.stop().await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_snapshot_can_finish_while_workers_are_busy() {
+        let f = Fixture::new(true, false);
+        let source = f.root.join("program");
+        std::fs::write(source.join("main.py"), "def main(game): pass").unwrap();
+        let runtime = Arc::new(test_runtime(5000, 256, 8));
+        let storage = Arc::new(RwLock::new(()));
+        let reader = storage.read().await;
+        let all_workers = runtime
+            .gate
+            .acquire_many(runtime.config.workers as u32)
+            .await
+            .unwrap();
+        let task = {
+            let pool = runtime.clone();
+            let lock = storage.clone();
+            let path = source.clone();
+            let context = f.context();
+            tokio::spawn(async move { pool.run_scheduled(&path, lock, context).await })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !runtime.snapshots.lock().unwrap().contains_key(&source) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        drop(reader);
+        // A queued decision must not retain storage access while waiting for Python.
+        let writer = tokio::time::timeout(Duration::from_secs(3), storage.write())
+            .await
+            .unwrap();
+        drop(writer);
+        task.abort();
+        assert!(task.await.err().unwrap().is_cancelled());
+        drop(all_workers);
+        assert!(runtime.running.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn pool_limits_concurrency_and_releases_cancelled_instances() {
         let f = Fixture::new(true, false);
@@ -1058,8 +1607,8 @@ mod tests {
             )
             .unwrap();
         }
-        let lock = Arc::new(Mutex::new(()));
-        let guard = lock.clone().lock_owned().await;
+        let lock = Arc::new(RwLock::new(()));
+        let guard = lock.clone().write_owned().await;
         let start = |fixture: &Fixture| {
             let runtime = runtime.clone();
             let source = fixture.root.join("program");
@@ -1187,11 +1736,11 @@ mod tests {
         assert!(failed.report.commands.is_empty());
         assert!(f.commit(1, failed));
         let current = f.context();
-        assert_eq!(current.organism.ai.pending_commands, commands);
-        assert_eq!(current.organism.ai.memory["controlled"], true);
+        assert_eq!(current.organism().ai.pending_commands, commands);
+        assert_eq!(current.organism().ai.memory["controlled"], true);
         let output = f.execute("def main(game):\n    pass\n", 5000, 256).await;
         assert!(f.commit(2, output));
-        assert!(f.context().organism.ai.pending_commands.is_empty());
+        assert!(f.context().organism().ai.pending_commands.is_empty());
     }
 
     #[tokio::test]
@@ -1240,7 +1789,7 @@ mod tests {
         let f = Fixture::with_components(true, false, &["jet_organ_1", "absorption_organ_1"]);
         let mut context = f.context();
         let absorber = context
-            .organism
+            .organism()
             .composition
             .components
             .values()
@@ -1255,7 +1804,7 @@ mod tests {
         }
         assert!(context.component_command(&json!({"component_id": absorber, "method": "absorb_air", "rate_mg_per_tick": 2})).is_err());
         let id = context
-            .organism
+            .organism()
             .composition
             .components
             .values()
@@ -1287,8 +1836,9 @@ mod tests {
             request[field] = value;
             assert!(context.component_command(&request).is_err(), "{request}");
         }
-        context
-            .organism
+        let organism_id = context.organism_id;
+        Arc::make_mut(&mut context.world)
+            .organisms.get_mut(&organism_id).unwrap()
             .component_states
             .get_mut(&id)
             .unwrap()
@@ -1307,7 +1857,7 @@ mod tests {
                 .commit_tick(f.metadata.id, &initial, vec![])
                 .unwrap()
         );
-        let before = f.context().organism;
+        let before = f.context().organism().clone();
         let output = f.execute("def main(game):\n    jet = next(part for part in game.me.components.values() if part.component == 'jet_organ_1')\n    jet.jet('water', 31)\n    jet.jet('oxygen', 0)\n", 5000, 256).await;
         assert!(output.report.ok, "{:?}", output.report);
         assert_eq!(output.report.commands.len(), 1);
@@ -1321,7 +1871,7 @@ mod tests {
         );
         let commands = output.report.commands.clone();
         assert!(f.commit(0, output));
-        let after = f.context().organism;
+        let after = f.context().organism().clone();
         assert_eq!(after.ai.pending_commands, commands);
         let root = before.composition.root_body.unwrap();
         for (id, state) in &before.component_states {
@@ -1343,7 +1893,7 @@ mod tests {
         let error = runtime
             .run(
                 &f.root.join("program"),
-                Arc::new(Mutex::new(())),
+                Arc::new(RwLock::new(())),
                 f.context(),
             )
             .await

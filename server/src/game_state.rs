@@ -45,7 +45,7 @@ pub struct GameState {
     pub components: Arc<ComponentRegistry>,
     pub terrains: Arc<crate::domain::TerrainRegistry>,
     pub organism_instance_storage: Arc<PathBuf>,
-    pub organism_model_storage_lock: Arc<tokio::sync::Mutex<()>>,
+    pub organism_model_storage_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl GameState {
@@ -290,7 +290,7 @@ mod tests {
                 .unwrap(),
             ),
             organism_instance_storage: Arc::new(root.join("instances")),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         };
         let app = crate::api::game_router(state.clone());
         let pack = serde_json::to_value(
@@ -498,7 +498,7 @@ mod tests {
             elements: Arc::new(crate::domain::create_default_element_registry().unwrap()),
             ai_runtime: Arc::new(AiRuntime::new(crate::config::AiConfig::default()).unwrap()),
             organism_instance_storage: Arc::new(root.join("instances")),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         };
         let logs = crate::observability::LogStore::open(root.join("logs")).unwrap();
         let app = crate::api::game_router(state.clone())

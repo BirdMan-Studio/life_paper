@@ -140,7 +140,7 @@ mod tests {
                 .unwrap(),
             ),
             organism_instance_storage: Arc::new(std::path::PathBuf::new()),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         };
         let guard = BodyGuard::new(state.clone());
         let app = game_router_guarded(state, guard.clone());
@@ -273,7 +273,7 @@ mod tests {
             organism_models: crate::db::OrganismModelRepository::new(pg),
             organism_model_storage: Arc::new(std::path::PathBuf::new()),
             organism_instance_storage: Arc::new(std::path::PathBuf::new()),
-            organism_model_storage_lock: Arc::new(tokio::sync::Mutex::new(())),
+            organism_model_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
             redis_pool: crate::db::redis_pool::create_pool(&crate::config::RedisConfig {
                 host: "127.0.0.1".into(),
                 port: 1,

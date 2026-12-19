@@ -17,7 +17,7 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 struct WorldTick {
     spatial: Arc<std::sync::OnceLock<super::dynamics::OrganismSpatialIndex>>,
     snapshot: Arc<World>,
-    pending: VecDeque<Uuid>,
+    pending: VecDeque<Vec<Uuid>>,
     running: usize,
     next_tick: Instant,
     results: Vec<AiCommit>,
@@ -25,12 +25,33 @@ struct WorldTick {
     finished: bool,
 }
 
+// Keep batches stable across ticks, but never put two players' context
+// data in the same packet. Small worlds should still use all free workers.
+fn owner_batches(
+    eligible: impl Iterator<Item = (i64, Uuid)>,
+    workers: usize,
+    limit: usize,
+) -> VecDeque<Vec<Uuid>> {
+    let mut owners = std::collections::BTreeMap::<i64, Vec<Uuid>>::new();
+    let mut count = 0;
+    for (owner, id) in eligible {
+        owners.entry(owner).or_default().push(id);
+        count += 1;
+    }
+    let width = limit.min((count / workers).max(1));
+    let mut batches = VecDeque::new();
+    for ids in owners.values() {
+        batches.extend(ids.chunks(width).map(<[Uuid]>::to_vec));
+    }
+    batches
+}
+
 pub async fn run(
     worlds: Arc<WorldDirectory>,
     runtime: Arc<AiRuntime>,
     elements: Arc<crate::domain::ElementRegistry>,
     instance_storage: Arc<PathBuf>,
-    model_storage_lock: Arc<tokio::sync::Mutex<()>>,
+    model_storage_lock: Arc<tokio::sync::RwLock<()>>,
 ) {
     tracing::info!(target: "game", "game loop started");
     let mut ticks: HashMap<Uuid, WorldTick> = HashMap::new();
@@ -51,7 +72,7 @@ pub async fn run(
                 let task_id = match result {
                     Ok((task_id, result)) => {
                         if let Some(id) = job_worlds.get(&task_id) {
-                            if let Some(tick) = ticks.get_mut(id) { tick.results.push(result); }
+                            if let Some(tick) = ticks.get_mut(id) { tick.results.extend(result); }
                         }
                         task_id
                     },
@@ -89,18 +110,18 @@ pub async fn run(
             let Some(snapshot) = metadata.world() else {
                 continue;
             };
-            let pending = snapshot
-                .organisms
-                .values()
-                .filter(|organism| {
-                    runtime.config.enabled
-                        && organism
-                            .component_states
-                            .values()
-                            .any(|state| state.energy_mj > 0)
-                })
-                .map(|organism| organism.id)
-                .collect::<VecDeque<_>>();
+            let eligible = snapshot.organisms.values().filter(|organism| {
+                runtime.config.enabled
+                    && organism
+                        .component_states
+                        .values()
+                        .any(|state| state.energy_mj > 0)
+            });
+            let pending = owner_batches(
+                eligible.map(|o| (o.owner_user_id, o.id)),
+                runtime.config.workers,
+                runtime.config.batch_size,
+            );
             let has_work = !pending.is_empty();
             ticks.insert(
                 id,
@@ -153,7 +174,9 @@ pub async fn run(
         }
 
         // Round-robin worlds so a large organism list cannot monopolize the pool.
-        while jobs.len() < runtime.config.workers {
+        // Bound preparation + ready waiters + execution, not just execution.
+        // Prepared jobs use bounded warm-worker handoffs with a FIFO fallback.
+        while jobs.len() < runtime.config.workers.saturating_mul(3) {
             let Some(id) = ready.pop_front() else {
                 break;
             };
@@ -166,7 +189,7 @@ pub async fn run(
             else {
                 continue;
             };
-            let Some(organism_id) = tick.pending.pop_front() else {
+            let Some(ids) = tick.pending.pop_front() else {
                 continue;
             };
             if !tick.pending.is_empty() {
@@ -178,33 +201,34 @@ pub async fn run(
             let elements = elements.clone();
             let terrains = worlds.terrains();
             let spatial = tick.spatial.clone();
-            let source = worlds.instance_dir(id, &instance_storage).join(organism_id.to_string());
+            let folder = worlds.instance_dir(id, &instance_storage);
             let storage_lock = model_storage_lock.clone();
             let handle = jobs.spawn(async move {
-                let organism = &snapshot.organisms[&organism_id];
-                let expected_calls = organism.ai.calls;
-                let context = AiContext::new(&metadata, snapshot.clone(), organism, elements, terrains, spatial);
-                let output = runtime.run_scheduled(&source, storage_lock, context).await;
-                let (report, memory) = match output {
-                    Ok(output) => (output.report, output.memory),
-                    Err(error) => (
-                        crate::domain::organism::AiRunReport {
-                            ok: false,
-                            logs: String::new(),
-                            error: Some(error.to_string()),
-                            duration_ms: 0,
-                            commands: Vec::new(),
-                            metrics: Default::default(),
-                        },
-                        None,
-                    ),
-                };
-                AiCommit {
-                    organism_id,
-                    expected_calls,
-                    report,
-                    memory,
-                }
+                let requests = ids
+                    .iter()
+                    .map(|organism_id| {
+                        let organism = &snapshot.organisms[organism_id];
+                        let context = AiContext::new(
+                            &metadata,
+                            snapshot.clone(),
+                            organism,
+                            elements.clone(),
+                            terrains.clone(),
+                            spatial.clone(),
+                        );
+                        (folder.join(organism_id.to_string()), context)
+                    })
+                    .collect();
+                let outputs = runtime.run_batch(requests, storage_lock).await;
+                ids.into_iter()
+                    .zip(outputs)
+                    .map(|(organism_id, output)| AiCommit {
+                        organism_id,
+                        expected_calls: snapshot.organisms[&organism_id].ai.calls,
+                        report: output.report,
+                        memory: output.memory,
+                    })
+                    .collect::<Vec<_>>()
             });
             job_worlds.insert(handle.id(), id);
         }
@@ -219,6 +243,27 @@ mod tests {
         domain::{BiologicalOrganism, OrganismProgramId, organism::OrganismInstance},
     };
 
+    #[test]
+    fn batches_keep_owners_separate_without_padding_or_dropping_tail() {
+        let entries = (0..11).map(|i| ((i % 2) as i64, Uuid::from_u128(i)));
+        let batches = owner_batches(entries.clone(), 2, 4);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [4, 2, 4, 1]
+        );
+        for batch in &batches {
+            assert!(
+                batch
+                    .iter()
+                    .all(|id| id.as_u128() % 2 == batch[0].as_u128() % 2)
+            );
+        }
+        let mut ids: Vec<_> = batches.into_iter().flatten().collect();
+        ids.sort();
+        assert_eq!(ids, entries.clone().map(|(_, id)| id).collect::<Vec<_>>());
+        assert_eq!(owner_batches(entries, 12, 4).len(), 11);
+    }
+
     #[tokio::test]
     async fn empty_world_commits_immediately_then_waits_for_the_next_start() {
         let worlds = Arc::new(WorldDirectory::new(Arc::new(
@@ -231,7 +276,7 @@ mod tests {
             worlds, runtime.clone(),
             Arc::new(crate::domain::create_default_element_registry().unwrap()),
             Arc::new(std::env::temp_dir()),
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(tokio::sync::RwLock::new(())),
         ));
         for tick in 1..=2 {
             tokio::time::timeout(Duration::from_millis(1500), async {
@@ -307,7 +352,7 @@ mod tests {
             runtime.clone(),
             Arc::new(crate::domain::create_default_element_registry().unwrap()),
             Arc::new(root.clone()),
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(tokio::sync::RwLock::new(())),
         ));
         let outcome = tokio::time::timeout(Duration::from_secs(2), async {
             loop {

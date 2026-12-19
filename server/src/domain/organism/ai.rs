@@ -30,6 +30,8 @@ pub struct AiRunMetrics {
     pub code_version: String,
     pub snapshot_cache_hit: bool,
     pub code_cache_hit: bool,
+    pub layout_cache_hit: bool,
+    pub shared_code_hit: bool,
     pub worker_reused: bool,
     pub worker_pid: u32,
     pub snapshot_us: u64,

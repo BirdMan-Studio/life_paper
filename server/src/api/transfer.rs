@@ -77,7 +77,7 @@ async fn export_model(
     let session = authenticate(&state, &headers).await?;
     request.validate()?;
     state.admin.connected_server(&request.game_server_id)?;
-    let guard = state.organism_model_storage_lock.clone().lock_owned().await;
+    let guard = state.organism_model_storage_lock.clone().write_owned().await;
     let model = state
         .organism_models
         .find_owned(model_id, session.user_id)

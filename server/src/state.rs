@@ -20,7 +20,7 @@ pub struct AppState {
     pub organism_models: OrganismModelRepository,
     pub organism_model_storage: Arc<PathBuf>,
     pub organism_instance_storage: Arc<PathBuf>,
-    pub organism_model_storage_lock: Arc<tokio::sync::Mutex<()>>,
+    pub organism_model_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub redis_pool: RedisPool,
     pub elements: Arc<ElementRegistry>,
     pub components: Arc<ComponentRegistry>,
