@@ -18,7 +18,8 @@ export function enterWorld(id) { leaveWorld(); worldConnection = { id, controlle
 export async function enterLocalWorld(id, mode) {
   enterWorld(id)
   const signal = worldConnection.controller.signal
-  const connection = await localWorlds.connect(mode, signal)
+  worldConnection.localReady = localWorlds.connect(mode, signal)
+  const connection = await worldConnection.localReady
   signal.throwIfAborted()
   localConnection = connection
 }
@@ -57,6 +58,12 @@ async function getGameSession(worldId, serverId) {
 }
 
 async function requestTarget(path, options) {
+  // Scene components may mount while the desktop bridge is starting the local engine.
+  const pending = worldConnection
+  if (pending?.localReady && !localConnection && (path === '/python-api' || path.startsWith('/worlds/'))) {
+    await pending.localReady
+    pending.controller.signal.throwIfAborted()
+  }
   if (localConnection && (path === '/python-api' || /^\/worlds(?:\/|$|\?)/.test(path))) {
     const worldId = options?.gameWorldId || /^\/worlds\/([^/?]+)/.exec(path)?.[1]
     if (path !== '/python-api' && worldConnection?.id !== worldId) throw new ApiError('请先进入该世界')
