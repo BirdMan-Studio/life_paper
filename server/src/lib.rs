@@ -9,6 +9,7 @@ mod game_state;
 mod observability;
 mod relay;
 pub mod startup;
+mod simulation_jobs;
 mod state;
 mod transfer;
 mod tutorial;

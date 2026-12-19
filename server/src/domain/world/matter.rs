@@ -457,7 +457,9 @@ impl WorldMatter {
     pub fn advance_tick(&mut self) {
         self.tick = self.tick.saturating_add(1);
         let retention = (-EJECTA_DAMPING).exp();
-        for cloud in &mut self.ejecta {
+        // Clouds evolve independently. Keep stable compaction and index
+        // publication after the barrier so sample order is unchanged.
+        let step = |cloud: &mut EjectaCloud| {
             // Integrate exponential drag over one simulated second, then diffuse.
             cloud.x += cloud.velocity_x * (1.0 - retention) / EJECTA_DAMPING;
             cloud.y += cloud.velocity_y * (1.0 - retention) / EJECTA_DAMPING;
@@ -477,7 +479,10 @@ impl WorldMatter {
                 *mass *= EJECTA_RETENTION;
                 *mass > RESTORED_EPSILON_MG
             });
-        }
+        };
+        crate::simulation_jobs::for_each(self.ejecta.chunks_mut(1024), |batch| {
+            batch.iter_mut().for_each(step);
+        });
         self.ejecta.retain(|cloud| !cloud.amounts_mg.is_empty());
         self.clouds = spatial::Clouds::build(&self.ejecta);
         self.spatial.expire(self.tick);
@@ -1094,6 +1099,29 @@ mod tests {
         assert_eq!(matter.ejecta[0].velocity_x, 20000.0);
         matter.advance_tick();
         assert!(matter.ejecta[0].x > 10000.0 && matter.ejecta[0].y < -10000.0);
+    }
+
+    #[test]
+    fn batched_clouds_preserve_order_and_match_individual_steps() {
+        let mut matter = WorldMatter::default();
+        let water = ElementId::new("water").unwrap();
+        for i in 0..2051 {
+            matter.eject(
+                [i as f64 - 1000.0, 0.0],
+                [i as f64 % 40.0, -1.0],
+                [(water.clone(), if i % 7 == 0 { 1e-7 } else { 10.0 })].into(),
+                source(),
+            ).unwrap();
+        }
+        let mut expected = Vec::new();
+        for chunk in matter.ejecta.chunks(512) {
+            let mut single = WorldMatter::default();
+            single.ejecta = chunk.to_vec();
+            single.advance_tick();
+            expected.extend(single.ejecta);
+        }
+        matter.advance_tick();
+        assert_eq!(matter.ejecta, expected);
     }
 
     #[test]

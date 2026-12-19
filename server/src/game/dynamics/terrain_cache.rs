@@ -3,15 +3,21 @@ use crate::domain::{
     terrain::{TerrainDefinition, TerrainId, TerrainRegistry},
     world::{GroundGenerationConfig, TerrainLayer},
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
+};
 
-// Only materialize visited pixels. Each page is 2 KiB, with at most 8 MiB
-// of pixel indices per active world. Zero means not sampled yet.
+// Only materialize visited pixels. The FIFO holds 8 MiB of pixel indices.
+// Each reader may briefly pin 64 more 2 KiB pages. Zero means not sampled yet.
 const SIDE: usize = 32;
 const LIMIT: usize = 4096;
 const UNKNOWN: u16 = u16::MAX;
 type Key = (i32, i32);
-type Page = Box<[u16; SIDE * SIDE]>;
+type Page = Arc<[AtomicU16; SIDE * SIDE]>;
 
 #[derive(Debug)]
 struct Layout {
@@ -33,9 +39,13 @@ impl Layout {
 #[derive(Debug, Default)]
 pub(crate) struct TerrainPages {
     layout: Option<Layout>,
+    pool: Mutex<PagePool>,
+}
+
+#[derive(Debug, Default)]
+struct PagePool {
     slots: HashMap<Key, usize>,
     pages: Vec<(Key, Page)>,
-    hot: usize,
     victim: usize,
 }
 
@@ -52,43 +62,43 @@ impl TerrainPages {
             };
         }
     }
+}
 
-    fn select(&mut self, key: Key) -> usize {
+impl PagePool {
+    fn page(&mut self, key: Key) -> Page {
         if let Some(&slot) = self.slots.get(&key) {
-            return slot;
+            return self.pages[slot].1.clone();
         }
         let slot = if self.pages.len() < LIMIT {
-            self.pages.push((key, Box::new([0; SIDE * SIDE])));
+            self.pages
+                .push((key, Arc::new([const { AtomicU16::new(0) }; SIDE * SIDE])));
             self.pages.len() - 1
         } else {
-            // FIFO replacement reuses the allocation; no full-cache flush.
             let slot = self.victim;
             self.victim = (slot + 1) % LIMIT;
             let (old, cells) = &mut self.pages[slot];
             self.slots.remove(old);
             *old = key;
-            cells.fill(0);
+            // Readers of an evicted page may still be scanning its old coordinates.
+            if let Some(unique) = Arc::get_mut(cells) {
+                for cell in unique {
+                    *cell.get_mut() = 0;
+                }
+            } else {
+                *cells = Arc::new([const { AtomicU16::new(0) }; SIDE * SIDE]);
+            }
             slot
         };
         self.slots.insert(key, slot);
-        slot
-    }
-
-    #[inline]
-    fn cell(&mut self, x: i32, y: i32) -> &mut u16 {
-        let key = (x.div_euclid(SIDE as i32), y.div_euclid(SIDE as i32));
-        if self.pages.get(self.hot).is_none_or(|p| p.0 != key) {
-            self.hot = self.select(key);
-        }
-        let offset = y.rem_euclid(SIDE as i32) as usize * SIDE + x.rem_euclid(SIDE as i32) as usize;
-        &mut self.pages[self.hot].1[offset]
+        self.pages[slot].1.clone()
     }
 }
 
 pub(crate) struct TickTerrain<'a> {
     pub(super) registry: &'a TerrainRegistry,
     palette: Vec<&'a TerrainDefinition>,
-    pages: Option<&'a mut TerrainPages>,
+    pages: Option<&'a TerrainPages>,
+    front: [Option<(Key, Page)>; 64],
     local: HashMap<Key, Option<&'a TerrainDefinition>>,
 }
 
@@ -99,6 +109,7 @@ impl<'a> TickTerrain<'a> {
             registry,
             palette: Vec::new(),
             pages: None,
+            front: [const { None }; 64],
             local: HashMap::new(),
         }
     }
@@ -112,33 +123,56 @@ impl<'a> TickTerrain<'a> {
             return Self::new(registry);
         }
         pages.prepare(world);
+        Self::shared(registry, pages)
+    }
+
+    pub(super) fn fork(&self) -> TickTerrain<'a> {
+        match self.pages {
+            Some(pages) => Self::shared(self.registry, pages),
+            None => Self::new(self.registry),
+        }
+    }
+
+    fn shared(registry: &'a TerrainRegistry, pages: &'a TerrainPages) -> Self {
         let mut palette: Vec<_> = registry.iter().collect();
         palette.sort_unstable_by_key(|t| &t.id);
         Self {
             registry,
             palette,
             pages: Some(pages),
+            front: [const { None }; 64],
             local: HashMap::new(),
         }
     }
 
     #[inline]
     pub(super) fn get(&mut self, world: &World, x: i32, y: i32) -> Option<&'a TerrainDefinition> {
-        let Some(pages) = &mut self.pages else {
+        let Some(pages) = self.pages else {
             return *self.local.entry((x, y)).or_insert_with(|| {
                 self.registry
                     .get(world.terrain_at(MapPosition { x, y }).as_str())
             });
         };
-        let cell = pages.cell(x, y);
-        if *cell == 0 {
+        let key = (x.div_euclid(SIDE as i32), y.div_euclid(SIDE as i32));
+        let slot = (key.0 as usize & 7) | ((key.1 as usize & 7) << 3);
+        let entry = &mut self.front[slot];
+        if entry.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            *entry = Some((key, pages.pool.lock().unwrap().page(key)));
+        }
+        let offset = y.rem_euclid(SIDE as i32) as usize * SIDE + x.rem_euclid(SIDE as i32) as usize;
+        let cell = &entry.as_ref().unwrap().1[offset];
+        // A cell is the entire value, not a pointer. Racing misses compute
+        // the same palette index from the same immutable world.
+        let mut index = cell.load(Ordering::Relaxed);
+        if index == 0 {
             let id = world.terrain_at(MapPosition { x, y });
-            *cell = self
+            index = self
                 .palette
                 .binary_search_by(|t| t.id.cmp(id))
                 .map_or(UNKNOWN, |i| (i + 1) as u16);
+            cell.store(index, Ordering::Relaxed);
         }
-        self.palette.get(*cell as usize - 1).copied()
+        self.palette.get(index as usize - 1).copied()
     }
 
     #[inline]
@@ -167,8 +201,9 @@ mod tests {
             for x in [-33, -32, -1, 0, 31, 32] {
                 assert_eq!(terrain.blocked(&world, x, -1), x == -32);
             }
-            assert_eq!(pages.pages.len(), 4);
-            assert_ne!(*pages.cell(-32, -1), 0);
+            let mut pool = pages.pool.lock().unwrap();
+            assert_eq!(pool.pages.len(), 4);
+            assert_ne!(pool.page((-1, -1))[31 * SIDE].load(Ordering::Relaxed), 0);
         }
         let plain = WorldGeneratorEditor::new(&registry, "grassland")
             .unwrap()
@@ -179,12 +214,14 @@ mod tests {
 
     #[test]
     fn reused_slots_never_expose_old_pixels() {
-        let mut pages = TerrainPages::default();
+        let mut pool = PagePool::default();
+        let pinned = pool.page((0, 0));
         for i in 0..LIMIT {
-            *pages.cell((i * SIDE) as i32, 0) = 7;
+            pool.page((i as i32, 0))[0].store(7, Ordering::Relaxed);
         }
-        assert_eq!(*pages.cell(-32, 0), 0);
-        assert_eq!(*pages.cell(0, 0), 0);
-        assert_eq!(pages.slots.len(), LIMIT);
+        assert_eq!(pool.page((-1, 0))[0].load(Ordering::Relaxed), 0);
+        assert_eq!(pinned[0].load(Ordering::Relaxed), 7);
+        assert_eq!(pool.page((0, 0))[0].load(Ordering::Relaxed), 0);
+        assert_eq!(pool.slots.len(), LIMIT);
     }
 }

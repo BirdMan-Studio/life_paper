@@ -111,6 +111,8 @@ fn pose(organism: &OrganismInstance) -> Isometry<f64> {
 }
 
 mod terrain_cache;
+mod regions;
+pub(crate) use regions::advance_regions;
 pub(crate) use terrain_cache::{TerrainPages, TickTerrain};
 
 fn legal(
@@ -765,6 +767,16 @@ pub(crate) fn advance_cached(
         return;
     };
     let drive = execute_with_matter(organism, g.mass.local_com, world, terrain.registry, matter);
+    integrate(organism, world, terrain, g, drive);
+}
+
+fn integrate(
+    organism: &mut OrganismInstance,
+    world: &World,
+    terrain: &mut TickTerrain<'_>,
+    g: Geometry,
+    drive: Drive,
+) {
     if !place_cached(organism, world, terrain) {
         publish(organism, &pose(organism), Vector::zeros(), 0.0);
         return;
@@ -1204,6 +1216,52 @@ mod tests {
             .unwrap()
             .build();
         (world, terrains)
+    }
+
+    #[test]
+    fn region_motion_matches_ordered_steps_across_boundaries() {
+        let (mut world, terrains) = flat("grassland");
+        for i in -20..20 {
+            let mut body = creature(i % 4);
+            if i == 0 {
+                // One body spans multiple smaller neighbors and cache pages.
+                let hull = body.composition.components.values_mut()
+                    .find(|part| part.placement.host_body.is_none()).unwrap();
+                hull.placement.size.length_px = 400;
+                assert!(geometry(&body).unwrap().radius >= 200.0);
+            }
+            body.position = MapPosition { x: i * 31, y: (i % 3) * 32 };
+            world.organisms.insert(body.id, body);
+        }
+        let mut pages = TerrainPages::default();
+        for _ in 0..2 {
+            let mut ordered = world.clone();
+            let mut regional = world.clone();
+            let mut a = world.matter.clone();
+            let mut b = a.clone();
+            a.advance_tick();
+            b.advance_tick();
+            let mut serial = TickTerrain::new(&terrains);
+            for organism in ordered.organisms.values_mut() {
+                advance_cached(organism, &world, &mut serial, &mut a);
+            }
+            let shared = TickTerrain::cached(&terrains, &mut pages, &world);
+            advance_regions(&mut regional, &world, &shared, &mut b);
+            assert_eq!(ordered.organisms, regional.organisms);
+            // Each independent run allocates fresh launch UUIDs. Normalize
+            // those only, checking the cloud-to-journal association first.
+            for (expected, actual) in a.ejecta.iter().zip(&mut b.ejecta) {
+                let launch = b.records.iter_mut()
+                    .filter_map(|r| r.launch.as_mut())
+                    .find(|l| l.id == actual.id).unwrap();
+                actual.id = expected.id;
+                launch.id = expected.id;
+            }
+            assert_eq!(a, b);
+            regional.matter = b;
+            regional.tick += 1;
+            world = regional;
+        }
     }
 
     #[test]

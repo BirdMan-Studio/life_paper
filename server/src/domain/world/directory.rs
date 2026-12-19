@@ -644,14 +644,7 @@ impl WorldDirectory {
         matter.advance_tick();
         let mut pages = world.terrain_pages.lock().expect("terrain cache poisoned");
         let mut terrain = crate::game::dynamics::TickTerrain::cached(&self.terrains, &mut pages, snapshot);
-        for organism in updated.organisms.values_mut() {
-            crate::game::dynamics::advance_cached(
-                organism,
-                snapshot,
-                &mut terrain,
-                &mut matter,
-            );
-        }
+        crate::game::dynamics::advance_regions(&mut updated, snapshot, &terrain, &mut matter);
         crate::game::dynamics::resolve_antennae(&mut updated, &mut terrain);
         drop(terrain);
         drop(pages);
