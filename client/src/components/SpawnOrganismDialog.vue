@@ -81,15 +81,15 @@ onMounted(() => { dialog.value.focus(); loadCatalog() })
           <div v-for="row in rows" :key="row.id" class="spawn-row">
             <label>组件容器<select v-model="row.component" required><option v-for="container in containers" :key="container.id" :value="container.id">{{ container.label }}</option></select></label>
             <label>储存类型<select v-model="row.kind"><option value="non_gas_contents_mg">固体 / 液体 (mg)</option><option value="gas_contents_ul">气体 (µL)</option></select></label>
-            <label>物质<select v-model="row.element" aria-label="物质" required><option v-for="element in substances" :key="element.id" :value="element.id">{{ element.name }} ({{ element.id }})</option></select></label>
-            <label>数量<input v-model="row.amount" type="number" min="0" :step="row.kind === 'gas_contents_ul' ? '1' : 'any'" required /></label>
+            <label>物质<select data-guide="spawn.element" v-model="row.element" aria-label="物质" required><option v-for="element in substances" :key="element.id" :value="element.id">{{ element.name }} ({{ element.id }})</option></select></label>
+            <label>数量<input data-guide="spawn.amount" v-model="row.amount" type="number" min="0" :step="row.kind === 'gas_contents_ul' ? '1' : 'any'" required /></label>
             <button type="button" class="icon-btn" title="移除物资" aria-label="移除物资" @click="rows = rows.filter(item => item.id !== row.id)"><Trash2 :size="16" /></button>
           </div>
-          <button type="button" class="ghost-btn" :disabled="!containers.length || !substances.length" @click="addRow"><Plus :size="15" />添加物资</button>
+          <button type="button" class="ghost-btn" :disabled="!containers.length || !substances.length" data-guide="spawn.add" @click="addRow"><Plus :size="15" />添加物资</button>
         </fieldset>
         <p v-if="validation" class="spawn-error" role="alert">{{ validation }}</p>
       </template>
-      <div class="modal-actions"><button type="button" class="ghost-btn" :disabled="busy" @click="close">取消</button><button type="submit" class="primary-btn" :disabled="busy || loading || !!error || !!validation"><Plus :size="15" />{{ busy ? '创建中…' : '创建实例' }}</button></div>
+      <div class="modal-actions"><button type="button" class="ghost-btn" :disabled="busy" @click="close">取消</button><button data-guide="spawn.confirm" type="submit" class="primary-btn" :disabled="busy || loading || !!error || !!validation"><Plus :size="15" />{{ busy ? '创建中…' : '创建实例' }}</button></div>
     </form>
   </div>
 </template>

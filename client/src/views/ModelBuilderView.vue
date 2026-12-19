@@ -35,8 +35,8 @@ async function createModel() {
   <section class="builder-page">
     <header class="builder-page-header">
       <button class="icon-btn builder-back" :title="t('detail.back')" @click="emit('back')"><ArrowLeft :size="19" /></button>
-      <div class="builder-title"><span class="eyebrow cyan-text">{{ t('labels.builder') }}</span><input v-model="name" :placeholder="t('models.namePlaceholder')" /></div>
-      <div class="builder-save-area"><span v-if="formError" class="builder-error">{{ formError }}</span><button class="primary-btn" :disabled="busy" @click="createModel"><Save :size="15" /> {{ busy ? t('models.creating') : t('common.save') }}</button></div>
+      <div class="builder-title"><span class="eyebrow cyan-text">{{ t('labels.builder') }}</span><input v-model="name" data-guide="builder.name" :placeholder="t('models.namePlaceholder')" /></div>
+      <div class="builder-save-area"><span v-if="formError" class="builder-error">{{ formError }}</span><button class="primary-btn" data-guide="builder.save" :disabled="busy" @click="createModel"><Save :size="15" /> {{ busy ? t('models.creating') : t('common.save') }}</button></div>
     </header>
     <OrganismAssembler ref="assembly" :components="components" />
   </section>

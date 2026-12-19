@@ -833,7 +833,7 @@ mod tests {
             .await
             .1;
         assert_eq!(progress["data"]["completed"], false);
-        assert_eq!(progress["data"]["panels"][0]["title"], "欢迎来到生命实验场");
+        assert_eq!(progress["data"]["steps"][0]["title"], "欢迎来到生命实验场");
         let another_user = transfer::sign(&key, "game-entry", "game-1", 8, ()).unwrap();
         assert_eq!(
             request(&app, "GET", &state_path, &another_user, Value::Null)

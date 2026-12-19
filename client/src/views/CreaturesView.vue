@@ -184,7 +184,7 @@ async function unlock() {
 </script>
 
 <template>
-  <section class="content" @keydown.esc="closeDetails">
+  <section class="content" data-guide="creatures.tree" @keydown.esc="closeDetails">
     <div class="page-intro">
       <div>
         <span class="eyebrow cyan-text">{{ t('nav.creatures') }}</span>

@@ -191,8 +191,12 @@
       "order": 10,
       "prerequisites": [],
       "map": { "level_id": "tutorial_welcome", "size_px": 1200, "water_radius_px": 80, "seed": 101, "spawn": { "x": 600, "y": 600 } },
-      "events": [{ "id": "start", "trigger": "world_enter", "once": true, "ui": "on_start" }],
-      "ui": { "on_start": { "panel": "tutorial" } }
+      "events": [{ "id": "start", "trigger": "world_enter", "once": true }],
+      "steps": [
+        { "page": "models", "target": "models.create", "text": "这里可以新建模型。", "placement": "left", "advance": { "type": "next" } },
+        { "page": "world", "position": { "x": 40, "y": 100 }, "text": "观察地图。", "advance": { "type": "next" } },
+        { "target": "world.createCreature", "text": "点击创建生物。", "highlight": { "color": "#69E0A3", "padding": 6 }, "mask": { "opacity": 0.65, "blockInteraction": true }, "advance": { "type": "click" } }
+      ]
     }
   ]
 }
@@ -202,13 +206,13 @@
 
 `GET /tutorials/{tutorial_id}/package`
 
-向鉴权服请求，需要中心账号会话。返回 `data.version: 1`、`data.definition`（节点定义、事件、UI、`models` 示例生物包）及 `data.world`（完整初始地图，包括地形层和地基参数）。仅传输内容，不在鉴权服或远程游戏服创建玩家世界。
+向鉴权服请求，需要中心账号会话。返回 `data.version: 1`、`data.definition`（节点定义、事件、交互步骤、`models` 示例生物包）及 `data.world`（完整初始地图，包括地形层和地基参数）。仅传输内容，不在鉴权服或远程游戏服创建玩家世界。
 
 ### 导入本地教程世界
 
 `POST /worlds/tutorial/import`
 
-向桌面客户端启动的本地游戏服发送下载得到的完整包，需要本地引擎令牌。只允许 `auth.mode = "local"`；联机游戏服拒绝导入。校验版本、节点、地图参数和本地前置关卡进度后，保存初始地图、事件、UI、示例模型并创建本地世界；相同玩家和关卡重复导入返回已有世界，保留原进度。不会采用包内携带的通关状态。
+向桌面客户端启动的本地游戏服发送下载得到的完整包，需要本地引擎令牌。只允许 `auth.mode = "local"`；联机游戏服拒绝导入。校验版本、节点、地图参数和本地前置关卡进度后，保存初始地图、事件、交互步骤、示例模型并创建本地世界；相同玩家和关卡重复导入返回已有世界，保留原进度。不会采用包内携带的通关状态。
 
 首次点击教程节点才下载和导入，再次进入只加载本地存档。教程运行、脚本执行、事件判定和 UI 状态均请求本地引擎，不申请游戏服连接票据、不使用中心中继，进度不回写中心。
 
@@ -220,13 +224,24 @@
 
 成功响应为标准世界摘要，包含 `id`、`name`、`owner_user_id`、`level_id` 和 `status`。
 
-内置教程使用服务端模板生成带围墙的地形：出生点保留安全草地，附近分布岩地、湿地及不规则水岸，水域分为浅水、池塘和深水；外围保留种子驱动的地基地形变化。地图尺寸、水域半径、地基种子和出生位置随目录定义，同一模板和种子生成结果一致。新布局仅用于新建世界，已有存档保留原地形。`events` 的 `ui` 引用同一节点 `ui` 对象中的面板名；`requires` 指定先发生的事件 ID，`condition.component` 可限制生物组件，`complete: true` 标记通关。当前触发器包括 `world_enter`、`organism_created`、`container_changed`、`jet_used`、`ejecta_settled`，全部由游戏服根据真实操作触发，每个事件只记录一次。事件定义和进度一起存档，旧教程世界保留创建时的定义。尚未通关同一游戏服上的前置教程时，创建返回 `409`。
+内置教程使用服务端模板生成带围墙的地形：出生点保留安全草地，附近分布岩地、湿地及不规则水岸，水域分为浅水、池塘和深水；外围保留种子驱动的地基地形变化。地图尺寸、水域半径、地基种子和出生位置随目录定义，同一模板和种子生成结果一致。新布局仅用于新建世界，已有存档保留原地形。`requires` 指定先发生的事件 ID，`condition.component` 可限制生物组件，`complete: true` 标记通关。当前触发器包括 `world_enter`、`organism_created`、`container_changed`、`jet_used`、`ejecta_settled`，全部由游戏服根据真实操作触发，每个事件只记录一次。事件定义和进度一起存档，缺少 steps 的内置教程存档在引擎读取时替换为新脚本，保留地图、示例模型和通关进度。尚未通关同一游戏服上的前置教程时，创建返回 `409`。
 
 ### 获取教程运行状态
 
 `GET /worlds/{world_id}/tutorial`
 
-仅允许世界所有者访问，普通世界返回 `404`。返回 `data.id`、`completed`、`fired_events`、已触发的 `panels` 和教程包内的 `models`。客户端展示面板中的 `title`、`message`、`steps`，不执行 UI 中的脚本或 HTML；示例生物代码通过本地游戏服的现有Python运行器执行。教程进度从本地世界存档恢复，刚通关时当前客户端立即更新科技树。
+仅允许世界所有者访问，普通世界返回 `404`。返回 `data.id`、`completed`、`fired_events`、完整的 `steps` 和教程包内的 `models`。客户端渲染纯文本，不执行引导中的 HTML 或脚本。示例生物仍由本地游戏服运行。
+
+### 编写交互引导
+
+直接编辑 `server/src/tutorials.json` 并重新构建分发服务。每个节点有 1–128 个步骤。新教程首次下载后使用存档中的脚本。测试新脚本时使用新存档。
+
+- `page`：进入该步骤时切换到 world、creatures、models、model-builder、docs 或 settings；省略则留在当前页。编辑器离开确认仍生效。切页时保留教程世界和本地事件轮询。
+- `title` 可选，`text` 必填。默认居中；`position.x/y` 为距视口左上角的 CSS 像素，优先于组件定位，自动限制在视口内。目标旁的 `placement` 可选 top、bottom、left、right，空间不足时自动换边。
+- `target` 对应 DOM 的 `data-guide`，不是 CSS 选择器。可用 nav.world、nav.models、nav.creatures、nav.docs、nav.settings、models.create、builder.name、builder.save、docs.search、creatures.tree、settings.panel、world.creatures、world.pause、world.createCreature、spawn.model、spawn.add、spawn.element、spawn.amount、spawn.confirm。重复标识取首个有布局的元素。给新控件添加同名属性即可接入。
+- 目标默认描边；`highlight: false` 关闭，或设置 color（#RRGGBB）、padding（0–32）。默认压暗并限制其他控件交互；`mask: false` 关闭遮罩及限制，或设置 opacity（0–1）、blockInteraction（布尔）。目标未出现时暂时解除限制。
+- `advance.type`：next 显示下一步；click、input、change 等待目标操作，后两者可用 value 指定匹配值，如 `{"type":"change","value":"water"}`；event 等待服务端事件 ID，如 `{"type":"event","id":"complete"}`。
+- `until` 指定已完成即可跳过本步的事件 ID。进入世界时根据存档中的 fired_events 恢复到对应阶段，不保存临时弹窗或单次点击。跳过引导只关闭本次提示，不会通关。
 
 ### 获取或创建新手世界
 

@@ -865,6 +865,9 @@ impl WorldDirectory {
         let snapshot: PersistedWorld =
             serde_json::from_slice(&data).map_err(WorldDirectoryError::Serialization)?;
         let mut world = super::generator::upgrade_normal_world(snapshot.world, &self.terrains);
+        if let Some(runtime) = &mut world.tutorial {
+            runtime.upgrade_builtin(!world.organisms.is_empty());
+        }
         world.matter.restore_history(&path.parent().unwrap().join("matter"))
             .map_err(WorldDirectoryError::Storage)?;
         for organism in world.organisms.values_mut() {

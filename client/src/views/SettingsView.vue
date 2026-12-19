@@ -17,7 +17,7 @@ function confirmDelete() { dialog.open = false; emit('delete-account') }
 </script>
 
 <template>
-  <section class="content">
+  <section class="content" data-guide="settings.panel">
     <div class="page-intro"><div><span class="eyebrow cyan-text">{{ t('labels.systemSettings') }}</span><h2>{{ t('nav.settings') }}</h2><p>{{ t('settings.subtitle') }}</p></div></div>
     <div class="settings-grid">
       <div class="setting-panel"><h3>{{ t('settings.preferences') }}</h3><label>{{ t('settings.language') }}<select :value="locale" @change="saveLanguage"><option value="zh_CN">简体中文</option><option value="en_US">English</option></select></label></div>

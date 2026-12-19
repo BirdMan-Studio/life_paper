@@ -14,7 +14,7 @@ import { useI18n } from '../i18n'
 import { terrainTileName } from '../rendering/terrain'
 
 const props = defineProps({ worlds: Array, tutorials: Array, gameServers: Array, worldMode: { type: String, default: 'multiplayer' }, worldReady: { type: Boolean, default: true }, activeWorld: Object, ground: Object, wallet: Object, models: Array, loading: Boolean, createLocalWorld: Function, openTutorial: Function, observerId: String })
-const emit = defineEmits(['select-mode', 'select-tutorial', 'select-world', 'close-world', 'refresh-worlds', 'toggle-world', 'notify'])
+const emit = defineEmits(['guide', 'select-mode', 'select-tutorial', 'select-world', 'close-world', 'refresh-worlds', 'toggle-world', 'notify'])
 const modes = [{ id: 'singleplayer', label: '单人', icon: HardDrive }, { id: 'multiplayer', label: '多人', icon: Users }, { id: 'tutorial', label: '教程', icon: BookOpen }]
 const { t } = useI18n()
 const selectedWorldId = ref(null)
@@ -140,7 +140,10 @@ async function refreshTutorial(worldId, revision) {
   if (props.worldMode !== 'tutorial') return
   const result = await apiRequest(`/worlds/${worldId}/tutorial`)
   if (worldId !== selectedWorldId.value || revision !== organismRequest) return
+  const initial = !tutorialState.value
   tutorialState.value = result.data
+  if (result.data.steps?.length) emit('guide', { ...result.data, worldId })
+  else if (initial) emit('notify', '教程包缺少交互步骤，请更新教程包和本地引擎。', 'error')
   const world = props.worlds?.find(world => world.id === worldId)
   if (world) world.tutorial_completed = result.data?.completed || false
 }
@@ -171,7 +174,7 @@ async function refreshOrganismStates() {
 }
 const pollInterval = 1500
 onMounted(() => { pollTimer = window.setInterval(refreshOrganismStates, pollInterval) })
-onBeforeUnmount(() => { window.clearInterval(pollTimer); organismRequest += 1; emit('close-world') })
+onBeforeUnmount(() => { window.clearInterval(pollTimer); organismRequest += 1; emit('guide', null); emit('close-world') })
 const selectedWorld = computed(() => props.worlds?.find(world => world.id === selectedWorldId.value) || null)
 const soupTotal = computed(() => props.wallet?.bio_soup?.reduce((sum, item) => sum + item.amount, 0) || 0)
 
@@ -227,6 +230,7 @@ watch([selectedWorldId, () => props.worldReady], async ([worldId, ready]) => {
   const request = ++organismRequest
   organisms.value = []
   tutorialState.value = null
+  emit('guide', null)
   addingOrganism.value = false
   spawnModel.value = null
   organismsLoading.value = !!worldId
@@ -256,6 +260,7 @@ async function addOrganism(initialContents) {
       organisms.value.push(result.data)
       addingOrganism.value = false
       spawnModel.value = null
+      if (props.worldMode === 'tutorial') await refreshTutorial(worldId, organismRequest)
     }
   } catch (error) { emit('notify', error.message, 'error') }
   finally { organismBusy.value = false }
@@ -361,7 +366,7 @@ async function addOrganism(initialContents) {
           <span id="world-back-hint" class="world-back-hint" role="tooltip">返回时会自动暂停模拟</span>
         </div>
         <button v-if="!replayOpen" class="ghost-btn" @click="openReplay()">录像回放</button>
-        <button v-if="!replayOpen && selectedWorld.status" class="ghost-btn world-pause" :disabled="returningToList" @click="emit('toggle-world')"><Pause v-if="selectedWorld.status === 'active'" :size="14" /><Play v-else :size="14" />{{ selectedWorld.status === 'active' ? t('world.pause') : t('world.resume') }}</button>
+        <button v-if="!replayOpen && selectedWorld.status" data-guide="world.pause" class="ghost-btn world-pause" :disabled="returningToList" @click="emit('toggle-world')"><Pause v-if="selectedWorld.status === 'active'" :size="14" /><Play v-else :size="14" />{{ selectedWorld.status === 'active' ? t('world.pause') : t('world.resume') }}</button>
         <button v-if="observed" class="ghost-btn world-pause" :aria-pressed="following" @click="following = !following">
           <Crosshair :size="14"/>{{ following ? '跟随中' : '跟随' }} · {{ observed.name }}
           ({{ observed.position.x }}, {{ observed.position.y }}) · {{ observed.component_states[observed.composition.root_body]?.energy_mj }} mJ
@@ -369,12 +374,11 @@ async function addOrganism(initialContents) {
       </div>
           <div v-if="tileHover" class="tile-inspector"><b>({{ tileHover.x }}, {{ tileHover.y }}) · {{ terrainTileName(tileHover, hoveredTerrain?.name) }}</b><span>高度 {{ tileHover.height }}%　干湿 {{ tileHover.moisture }}%</span><span>营养 {{ tileHover.nutrients }}%　温度 {{ tileHover.temperature }}%</span><span v-if="tileVisibility">{{ tileVisibility }}</span></div>
         <div v-if="!replayOpen" class="world-overlay world-creature-overlay" :class="{ 'is-open': creaturePanelOpen }">
-          <button type="button" class="world-creature-toggle" :aria-expanded="creaturePanelOpen" aria-controls="world-creature-panel" @click="creaturePanelOpen = !creaturePanelOpen">
-            {{ tutorialState ? '生物与教程' : t('world.creatures') }} <ChevronRight :size="14" />
+          <button type="button" data-guide="world.creatures" class="world-creature-toggle" :aria-expanded="creaturePanelOpen" aria-controls="world-creature-panel" @click="creaturePanelOpen = !creaturePanelOpen">
+            {{ t('world.creatures') }} <ChevronRight :size="14" />
           </button>
         <aside v-show="creaturePanelOpen" id="world-creature-panel" class="world-creature-panel">
-          <section v-if="tutorialState" class="tutorial-instructions" aria-label="教程任务"><template v-for="panel in tutorialState.panels" :key="panel.event_id"><h3 v-if="panel.title">{{ panel.title }}</h3><p v-if="panel.message">{{ panel.message }}</p><ol v-if="panel.steps"><li v-for="step in panel.steps" :key="step">{{ step }}</li></ol></template><strong v-if="tutorialState.completed">已通关</strong></section>
-          <div class="world-creature-heading"><div><span class="eyebrow">{{ t('world.creatureEyebrow') }}</span><h3>{{ t('world.creatures') }}</h3></div><button class="ghost-btn" type="button" aria-haspopup="dialog" :disabled="organismBusy" @click="addingOrganism = true"><Plus :size="15" /> 创建生物</button></div>
+          <div class="world-creature-heading"><div><span class="eyebrow">{{ t('world.creatureEyebrow') }}</span><h3>{{ t('world.creatures') }}</h3></div><button class="ghost-btn" type="button" data-guide="world.createCreature" aria-haspopup="dialog" :disabled="organismBusy" @click="addingOrganism = true"><Plus :size="15" /> 创建生物</button></div>
           <div v-if="organismsLoading" class="world-creature-empty">{{ t('world.loading') }}</div>
           <div v-else-if="!organisms.length" class="world-creature-empty"><span class="component-glyph violet"><Plus :size="17" /></span><strong>{{ t('world.noCreatures') }}</strong><small>{{ t('world.noCreaturesHint') }}</small></div>
           <div v-else class="world-creature-list">
@@ -398,7 +402,7 @@ async function addOrganism(initialContents) {
           <div class="action-dialog" role="dialog" aria-modal="true" aria-labelledby="world-model-picker-title" @keydown.esc.stop="addingOrganism = false">
             <h3 id="world-model-picker-title">{{ worldMode === 'tutorial' ? '选择教程模型' : '从模型仓库选择生物' }}</h3>
             <div class="organism-picker world-model-picker">
-              <button v-for="model in spawnModels" :key="model.id" type="button" @click="spawnModel = model">{{ model.name }}</button>
+              <button data-guide="spawn.model" v-for="model in spawnModels" :key="model.id" type="button" @click="spawnModel = model">{{ model.name }}</button>
               <small v-if="!spawnModels.length">{{ worldMode === 'tutorial' ? '当前教程暂无可用模型。' : '模型仓库为空，请先创建生物模型。' }}</small>
             </div>
             <div class="modal-actions"><button type="button" class="ghost-btn" v-focus @click="addingOrganism = false">取消</button></div>
@@ -541,7 +545,7 @@ async function addOrganism(initialContents) {
 .layer-options input { width:14px; height:14px; margin:0; accent-color:var(--cyan); cursor:pointer; }
 .local-world-name{display:flex;flex-direction:column;gap:8px;margin:20px 0;font-size:12px}.local-world-name input{height:38px;max-width:100%;border:1px solid var(--line);background:var(--bg);color:inherit;padding:8px}
 .tutorial-track{overflow:auto;padding:28px 8px 36px}.tutorial-graph{position:relative}.tutorial-connections{position:absolute;inset:0;pointer-events:none}.tutorial-connections path{fill:none;stroke:var(--amber);stroke-width:1.5;opacity:.55}.tutorial-node{position:absolute;display:flex;align-items:center;gap:14px;width:240px;min-height:116px;padding:16px;border:1px solid var(--line);background:rgba(16,25,37,.9);color:var(--amber);text-align:left}.tutorial-node-number{width:30px;height:30px;display:grid;place-items:center;border:1px solid currentColor;border-radius:50%;font:12px 'DM Mono',monospace;flex:none}.tutorial-node span:nth-child(2){display:flex;flex:1;flex-direction:column;gap:7px;min-width:0}.tutorial-node strong{color:#f3ead5;overflow-wrap:anywhere}.tutorial-node small{color:#9da6ae;line-height:1.5}.tutorial-node.locked{opacity:.45}.tutorial-node:hover{border-color:var(--amber)}
-.tutorial-tree{min-width:0;max-width:100%}.tutorial-node{flex:0 0 240px;max-width:240px;border-radius:6px}.tutorial-node:disabled{cursor:default}.tutorial-node.locked:hover{transform:none;border-color:var(--line)}.tutorial-instructions{padding:18px;border-bottom:1px solid var(--line);font-size:13px;line-height:1.7;overflow-wrap:anywhere}.tutorial-instructions h3{font-size:16px}.tutorial-instructions ol{padding-left:20px;color:var(--muted)}.tutorial-instructions strong{color:var(--lime)}
+.tutorial-tree{min-width:0;max-width:100%}.tutorial-node{flex:0 0 240px;max-width:240px;border-radius:6px}.tutorial-node:disabled{cursor:default}.tutorial-node.locked:hover{transform:none;border-color:var(--line)}
 .world-mode-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.world-mode-option{display:flex;align-items:center;gap:16px;min-height:130px;padding:24px;border:1px solid var(--line);border-radius:4px;background:rgba(16,25,37,.78);color:var(--cyan);text-align:left}.world-mode-option strong{flex:1;min-width:0;font-size:18px;color:#e0edf6}.world-mode-option:nth-child(2){color:var(--lime)}.world-mode-option:nth-child(3){color:var(--amber)}.world-mode-option:hover{border-color:currentColor}.world-mode-back{margin-bottom:20px}@media(max-width:900px){.world-mode-list{grid-template-columns:1fr}.world-mode-option{min-height:96px;padding:20px}}
 .world-list-heading{gap:12px}.world-list-heading>div{flex:1;min-width:0}.world-list-heading>.icon-btn{flex:none}.world-list-main{min-width:0}.world-list-main strong,.world-list-main small{overflow-wrap:anywhere}.world-list-empty select{max-width:100%;padding:8px;margin-bottom:14px;border:1px solid var(--line);background:var(--bg);color:inherit}.world-list-empty>.ghost-btn{display:inline-flex;align-items:center;gap:6px;margin-top:12px}
 @media(max-width:700px){.world-list-heading h2{font-size:24px;letter-spacing:0}.world-list-item{padding:14px;gap:10px}.world-workspace-header{flex-wrap:wrap;gap:10px}.world-workspace-title{min-width:0}.world-workspace-title h2{overflow-wrap:anywhere;font-size:20px}.world-map-meta{height:auto;min-height:45px;flex-wrap:wrap;gap:8px;padding:8px}.layer-options{gap:8px}}

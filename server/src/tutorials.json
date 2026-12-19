@@ -1,0 +1,75 @@
+[
+  {
+    "id": "welcome",
+    "title": "生命起点",
+    "description": "认识世界、身体和第一个生物。",
+    "order": 10,
+    "prerequisites": [],
+    "map": {"level_id": "tutorial_welcome", "size_px": 1200, "water_radius_px": 80, "seed": 101, "spawn": {"x": 600, "y": 600}},
+    "events": [
+      {"id": "start", "trigger": "world_enter", "once": true},
+      {"id": "first-organism", "trigger": "organism_created", "once": true},
+      {"id": "complete", "trigger": "organism_created", "once": true, "complete": true}
+    ],
+    "steps": [
+      {"page": "world", "title": "欢迎来到生命实验场", "text": "观察地图上的陆地和水域。接下来，我们将在出生点创建第一个生物。", "position": {"x": 40, "y": 100}, "mask": {"opacity": 0.25}, "advance": {"type": "next"}, "until": "first-organism"},
+      {"target": "world.createCreature", "text": "点击「创建生物」，打开模型列表。", "placement": "left", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.model", "text": "选择教程生物。它具有身体容器和喷射器。", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.confirm", "text": "点击「创建实例」，等待生物出现在地图上。", "advance": {"type": "event", "id": "first-organism"}, "until": "first-organism"},
+      {"text": "等待模拟确认任务结果。", "mask": false, "position": {"x": 24, "y": 110}, "advance": {"type": "event", "id": "complete"}},
+      {"title": "生命起点 · 已通关", "text": "可以继续实验，或返回世界列表。", "mask": false, "advance": {"type": "next"}}
+    ]
+  },
+  {
+    "id": "matter",
+    "title": "物质与容器",
+    "description": "学习固体、液体和气体容器。",
+    "order": 20,
+    "prerequisites": ["welcome"],
+    "map": {"level_id": "tutorial_matter", "size_px": 1600, "water_radius_px": 120, "seed": 102, "spawn": {"x": 800, "y": 800}},
+    "events": [
+      {"id": "start", "trigger": "world_enter", "once": true},
+      {"id": "first-organism", "trigger": "organism_created"},
+      {"id": "fill", "trigger": "container_changed", "once": true},
+      {"id": "complete", "trigger": "jet_used", "requires": ["fill"], "once": true, "complete": true}
+    ],
+    "steps": [
+      {"page": "world", "title": "物质与容器", "text": "身体容器可以储存固体、液体和气体。这次给生物装入水，看看喷射后容量如何变化。", "position": {"x": 40, "y": 100}, "mask": {"opacity": 0.25}, "advance": {"type": "next"}, "until": "first-organism"},
+      {"target": "world.createCreature", "text": "点击「创建生物」，打开模型列表。", "placement": "left", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.model", "text": "选择教程生物。它具有身体容器和喷射器。", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.add", "text": "查看容器容量，点击「添加物资」。", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.element", "text": "保持固体 / 液体储存类型，在物质列表中选择水（water）。", "advance": {"type": "change", "value": "water"}, "until": "first-organism"},
+      {"target": "spawn.amount", "text": "输入 100 mg 水，可供脚本每次喷射 20 mg。", "advance": {"type": "input", "value": "100"}, "until": "first-organism"},
+      {"target": "spawn.confirm", "text": "点击「创建实例」，等待生物出现在地图上。", "advance": {"type": "event", "id": "first-organism"}, "until": "first-organism"},
+      {"text": "保持模拟运行，观察容器中的水减少和喷射过程。若已暂停，请点击继续。", "mask": false, "position": {"x": 24, "y": 110}, "advance": {"type": "event", "id": "fill"}},
+      {"text": "等待模拟确认任务结果。", "mask": false, "position": {"x": 24, "y": 110}, "advance": {"type": "event", "id": "complete"}},
+      {"title": "物质与容器 · 已通关", "text": "可以继续实验，或返回世界列表。", "mask": false, "advance": {"type": "next"}}
+    ]
+  },
+  {
+    "id": "motion",
+    "title": "运动与喷射",
+    "description": "理解惯性、阻尼和扩散。",
+    "order": 30,
+    "prerequisites": ["matter"],
+    "map": {"level_id": "tutorial_motion", "size_px": 2000, "water_radius_px": 160, "seed": 103, "spawn": {"x": 1000, "y": 1000}},
+    "events": [
+      {"id": "start", "trigger": "world_enter", "once": true},
+      {"id": "first-organism", "trigger": "organism_created"},
+      {"id": "eject", "trigger": "jet_used", "once": true},
+      {"id": "complete", "trigger": "ejecta_settled", "requires": ["eject"], "once": true, "complete": true}
+    ],
+    "steps": [
+      {"page": "world", "title": "运动与喷射", "text": "这次用水推动生物。留意喷射方向和生物移动方向的关系。", "position": {"x": 40, "y": 100}, "mask": {"opacity": 0.25}, "advance": {"type": "next"}, "until": "first-organism"},
+      {"target": "world.createCreature", "text": "点击「创建生物」，打开模型列表。", "placement": "left", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.model", "text": "选择教程生物。它具有身体容器和喷射器。", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.add", "text": "查看容器容量，点击「添加物资」。", "advance": {"type": "click"}, "until": "first-organism"},
+      {"target": "spawn.element", "text": "保持固体 / 液体储存类型，在物质列表中选择水（water）。", "advance": {"type": "change", "value": "water"}, "until": "first-organism"},
+      {"target": "spawn.amount", "text": "输入 100 mg 水，可供脚本每次喷射 20 mg。", "advance": {"type": "input", "value": "100"}, "until": "first-organism"},
+      {"target": "spawn.confirm", "text": "点击「创建实例」，等待生物出现在地图上。", "advance": {"type": "event", "id": "first-organism"}, "until": "first-organism"},
+      {"text": "保持模拟运行，观察容器中的水减少和喷射过程。若已暂停，请点击继续。", "mask": false, "position": {"x": 24, "y": 110}, "advance": {"type": "event", "id": "eject"}},
+      {"text": "观察惯性和阻尼带来的减速，等待喷出物扩散消失。", "mask": false, "position": {"x": 24, "y": 110}, "advance": {"type": "event", "id": "complete"}},
+      {"title": "运动与喷射 · 已通关", "text": "可以继续实验，或返回世界列表。", "mask": false, "advance": {"type": "next"}}
+    ]
+  }
+]

@@ -13,7 +13,7 @@ function componentCount(model) { const value = model.composition?.components; re
   <section class="content">
     <div class="page-intro">
       <div><span class="eyebrow cyan-text">{{ t('labels.modelsEyebrow') }}</span><h2>{{ t('nav.models') }}</h2><p>{{ t('models.subtitle') }}</p></div>
-      <button class="primary-btn" @click="emit('create')"><Plus :size="16" /> {{ t('models.create') }}</button>
+      <button class="primary-btn" data-guide="models.create" @click="emit('create')"><Plus :size="16" /> {{ t('models.create') }}</button>
     </div>
     <div v-if="loading" class="empty-state">{{ t('models.loading') }}</div>
     <div v-else class="table-card">
